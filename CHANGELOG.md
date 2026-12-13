@@ -9,6 +9,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.10.4] - 2026-12-13
+
+### Fixed
+
+- Reuse verified invoice history within an extraction when its identity and
+  issue date are unchanged, avoiding repeated remote reads during repair.
+- Preserve the last schema-valid, non-imported extraction and validation
+  problem in the error report when a repair runs out of execution time.
+
 ## [0.10.3] - 2026-11-18
 
 ### Fixed
