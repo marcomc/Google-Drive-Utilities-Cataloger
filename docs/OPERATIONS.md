@@ -250,7 +250,11 @@ extraction when available, prior-attempt history, and verified supply context; i
 complete schema object rather than a partial patch. Configuration or
 spreadsheet-state errors stop without spending another model call. A repair is
 also deferred when the shared Apps Script runtime budget is nearly exhausted,
-so the file can retain a retryable outcome. The model can revise extracted data
+so the file can retain a retryable outcome. A time-budget error reports the last
+schema-valid extraction as not imported and includes the last validation
+problem when available. Verified history is reused only during the current
+extraction for an unchanged invoice identity and issue date; incomplete history
+is fetched again and every import still passes the normal validation. The model can revise extracted data
 and evidence but cannot change validation or import policy.
 Repairs preserve monetary fields only after their relevant validators pass and
 the next failure leaves that group unaffected. Identity, period, and disputed

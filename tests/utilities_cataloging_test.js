@@ -3401,6 +3401,125 @@ function testExtractionRepairLoopDefersWhenSharedRuntimeBudgetIsLow() {
   assert.equal(JSON.stringify(events).includes('Missing identifier'), false);
 }
 
+function testRepairHistoryIsReusedOnlyForMatchingInvoiceEvidence() {
+  const context = loadCataloger();
+  let reads = 0;
+  context.buildInvoiceRepairSupplyContext_ = (invoice) => {
+    reads += 1;
+    return { state: 'available', previousInvoices: [{ Frequency: 'monthly' }],
+      supplier: invoice.supplier };
+  };
+  const invoice = { ...validInvoice(), supplier: 'SUPPLIER',
+    original_file_id: 'file', address_evidence: 'first address' };
+  const cache = {};
+  const a = context.getInvoiceRepairSupplyContextCached_(invoice, 100000, cache);
+  const b = context.getInvoiceRepairSupplyContextCached_({ ...invoice }, 100000, cache);
+  assert.equal(reads, 1, 'same invoice must not repeat remote history reads');
+  assert.equal(a, b);
+  context.getInvoiceRepairSupplyContextCached_({ ...invoice, address_evidence: 'other address' }, 100000, cache);
+  assert.equal(reads, 2, 'changed identity requires fresh evidence');
+  context.getInvoiceRepairSupplyContextCached_({ ...invoice, issue_date: '2027-01-01' }, 100000, cache);
+  assert.equal(reads, 3, 'changed date requires fresh history');
+  for (const [field, value] of Object.entries({ original_file_id: 'other', document_type: 'Report',
+    supply_type: 'Water', supplier: 'OTHER', account_holder: 'Someone else' })) {
+    const before = reads;
+    context.getInvoiceRepairSupplyContextCached_({ ...invoice, [field]: value }, 100000, cache);
+    assert.equal(reads, before + 1, `changed ${field} requires fresh history`);
+  }
+  const completedReads = reads;
+  context.buildInvoiceRepairSupplyContext_ = () => { reads++; return { state: 'history-budget-limited' }; };
+  const unavailable = {};
+  context.getInvoiceRepairSupplyContextCached_(invoice, 100000, unavailable);
+  context.getInvoiceRepairSupplyContextCached_(invoice, 100000, unavailable);
+  assert.equal(reads, completedReads + 2, 'incomplete evidence must not be cached');
+}
+testRepairHistoryIsReusedOnlyForMatchingInvoiceEvidence();
+
+function testRepairLoopSharesHistoryWithoutSkippingValidation() {
+  const context = loadCataloger();
+  let reads = 0;
+  let calls = 0;
+  const invoice = { ...validInvoice(), original_file_id: 'file',
+    address_evidence: 'the address', supplier: 'SUPPLIER' };
+  context.buildInvoiceRepairSupplyContext_ = () => {
+    reads += 1;
+    return { state: 'available', previousInvoices: [{ Frequency: 'monthly' }] };
+  };
+  context.getHeaderAliases_ = () => ['Frequency'];
+  context.extractUtilityData_ = (_file, _policy, repair, _retry, deadline, cache) => {
+    calls += 1;
+    const history = context.getHistoricalInvoiceFrequencyEvidence_(invoice, deadline, cache);
+    assert.equal(history.frequency, 'monthly');
+    if (repair) assert.equal(repair.supplyContext.previousInvoices.length, 1);
+    return { ...invoice };
+  };
+  context.validateExtractedUtilityDataForImport_ = () => calls === 1 ?
+    context.invalidExtraction_('Mismatch', 'Check', { code: 'invoice_cost_reconciliation_mismatch',
+      fields: ['total'], repairable: true }) : { valid: true };
+  context.logCatalogEvent_ = () => {};
+  const result = context.extractUtilityDataWithRepair_({ getId: () => 'file' }, 'policy');
+  assert.equal(result.validation.valid, true);
+  assert.equal(calls, 2);
+  assert.equal(reads, 1, 'normalization and repair reuse only this execution history');
+}
+testRepairLoopSharesHistoryWithoutSkippingValidation();
+
+function testDeadlineDuringRepairPreservesRejectedSnapshotForReport() {
+  let now = 1000;
+  const context = loadCataloger({ Date: { now: () => now },
+    console: { ...console, error: () => {} } });
+  const file = { getId: () => 'deadline-file', getName: () => 'invoice.pdf',
+    getUrl: () => 'https://drive.test/deadline-file', getSize: () => 10 };
+  context.sha256ForFile_ = () => 'hash';
+  context.extractUtilityData_ = () => {
+    now = 56001;
+    return { ...validInvoice(), identifier: 'INV-PREVIOUS', total: 99 };
+  };
+  context.validateExtractedUtilityDataForImport_ = () =>
+    context.invalidExtraction_('Costs do not reconcile.', 'Check printed costs.', {
+      code: 'invoice_cost_reconciliation_mismatch', fields: ['total'], repairable: true
+    });
+  context.logCatalogEvent_ = () => {};
+  const result = context.processIntakeFile_(file, {}, 'policy', 100001);
+  assert.equal(result.status, 'ERROR');
+  assert.equal(result.extractionValidated, false);
+  assert.equal(result.extracted.identifier, 'INV-PREVIOUS');
+  assert.match(result.problem, /execution time is nearly exhausted/);
+  assert.match(result.recommendedAction, /Costs do not reconcile/);
+  assert.match(context.getExtractionSnapshotForErrorResult_(result), /INV-PREVIOUS/);
+}
+testDeadlineDuringRepairPreservesRejectedSnapshotForReport();
+
+function testDeadlineInsideRepairRequestPreservesPriorSnapshot() {
+  const context = loadCataloger({ console: { ...console, error: () => {} } });
+  let calls = 0;
+  const file = { getId: () => 'file', getName: () => 'invoice.pdf',
+    getUrl: () => 'https://drive.test/file', getSize: () => 10 };
+  context.sha256ForFile_ = () => 'hash';
+  context.extractUtilityData_ = () => {
+    calls += 1;
+    if (calls === 2) {
+      const error = new Error('Gemini generation was deferred because execution time is nearly exhausted.');
+      error.extractionRepairDeferred = true;
+      throw error;
+    }
+    return { ...validInvoice(), identifier: 'INV-PRIOR', total: 99 };
+  };
+  context.validateExtractedUtilityDataForImport_ = () =>
+    context.invalidExtraction_('Costs do not reconcile.', 'Check printed costs.', {
+      code: 'invoice_cost_reconciliation_mismatch', fields: ['total'], repairable: true
+    });
+  context.buildInvoiceRepairSupplyContext_ = () => ({ state: 'unavailable', previousInvoices: [] });
+  context.logCatalogEvent_ = () => {};
+  const result = context.processIntakeFile_(file, {}, 'policy');
+  assert.equal(calls, 2);
+  assert.equal(result.status, 'ERROR');
+  assert.equal(result.extractionValidated, false);
+  assert.equal(result.extracted.identifier, 'INV-PRIOR');
+  assert.match(result.recommendedAction, /Costs do not reconcile/);
+}
+testDeadlineInsideRepairRequestPreservesPriorSnapshot();
+
 function testExtractionRepairLoopPreservesNormalizationSnapshot() {
   const context = loadCataloger();
   const repairContexts = [];
