@@ -9,6 +9,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.10.4] - 2026-12-13
+
 ### Fixed
 
 - Reuse verified invoice history within an extraction when its identity and
