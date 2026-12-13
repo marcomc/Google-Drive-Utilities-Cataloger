@@ -3426,12 +3426,23 @@ function testRepairHistoryIsReusedOnlyForMatchingInvoiceEvidence() {
     context.getInvoiceRepairSupplyContextCached_({ ...invoice, [field]: value }, 100000, cache);
     assert.equal(reads, before + 1, `changed ${field} requires fresh history`);
   }
-  const completedReads = reads;
-  context.buildInvoiceRepairSupplyContext_ = () => { reads++; return { state: 'history-budget-limited' }; };
-  const unavailable = {};
-  context.getInvoiceRepairSupplyContextCached_(invoice, 100000, unavailable);
-  context.getInvoiceRepairSupplyContextCached_(invoice, 100000, unavailable);
-  assert.equal(reads, completedReads + 2, 'incomplete evidence must not be cached');
+  for (const state of ['unavailable', 'target-missing', 'history-incomplete',
+    'history-budget-limited', 'history-candidate-limited', 'unknown']) {
+    const before = reads;
+    context.buildInvoiceRepairSupplyContext_ = () => {
+      reads += 1;
+      return reads === before + 1 ? { state, previousInvoices: [] } :
+        { state: 'available', previousInvoices: [{ Frequency: 'monthly' }] };
+    };
+    const incompleteCache = {};
+    assert.equal(context.getInvoiceRepairSupplyContextCached_(invoice, 100000,
+      incompleteCache).state, state);
+    const recovered = context.getInvoiceRepairSupplyContextCached_(invoice, 100000,
+      incompleteCache);
+    assert.equal(reads, before + 2, `${state} must be read again`);
+    assert.equal(recovered.state, 'available');
+    assert.equal(recovered.previousInvoices.length, 1);
+  }
 }
 testRepairHistoryIsReusedOnlyForMatchingInvoiceEvidence();
 

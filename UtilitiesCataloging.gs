@@ -1184,8 +1184,7 @@ function getInvoiceRepairSupplyContextCached_(extracted, deadlineAt, cache) {
     return cache.context;
   }
   const context = buildInvoiceRepairSupplyContext_(extracted, deadlineAt);
-  if (['unavailable', 'history-budget-limited', 'history-candidate-limited']
-    .indexOf(context.state) < 0) {
+  if (context.state === 'available') {
     cache.key = key;
     cache.context = context;
   }
