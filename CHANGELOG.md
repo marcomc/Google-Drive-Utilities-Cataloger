@@ -9,6 +9,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.10.6] - 2026-12-31
+
+### Added
+
+- Provide an owner-controlled single-file import that disables paid Vertex
+  fallback for that execution while preserving the installed configuration.
+- Require a verified billing-disabled Gemini key project and retain the
+  restriction across interrupted runs and recovery.
+
 ## [0.10.5] - 2026-12-31
 
 ### Fixed

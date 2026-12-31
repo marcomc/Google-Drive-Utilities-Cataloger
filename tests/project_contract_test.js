@@ -145,7 +145,8 @@ function testCommittedJsonAndRuntimeConfig() {
 function testRequiredEntrypointValidationIsTopLevelAndNegativeSafe() {
   const { requiredEntrypoints, missingEntrypoints, sourceSyntaxError } = require(
     '../scripts/lib/apps-script-entrypoints.js');
-  assert.equal(requiredEntrypoints.length, 31);
+  assert.equal(requiredEntrypoints.length, 32);
+  assert.ok(requiredEntrypoints.includes('processSingleIntakeFileWithoutPaidFallback'));
   const sources = requiredEntrypoints.map((name) => `function ${name}() {}`);
   assert.deepEqual(missingEntrypoints(sources), [], 'cross-file declarations');
   const temporaryDirectory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'gduc-entrypoints-'));

@@ -10251,6 +10251,9 @@ function testSingleFileProcessesOnlyTheValidatedTarget() {
 
   assert.equal(context.processSingleIntakeFile('file-id'), result);
   assert.deepEqual(calls, ['flush', 'process']);
+  context.loadIntakeFileState_ = () => ({ 'file-id': { noPaidFallback: true } });
+  assert.throws(() => context.processSingleIntakeFile('file-id'), /no-paid-fallback entry point/);
+  assert.deepEqual(calls, ['flush', 'process', 'flush']);
 }
 
 function testSingleFilePersistsWhenOperatorLinksFail() {
@@ -11855,5 +11858,105 @@ testBilledMonthRangeWriteAndVerificationForAllSupplies();
   assert.throws(() => context.normalizeExtraction_({ ...raw }, {},
     rootPolicy + '\n' + rootPolicy), /one complete report-archive block/);
 }
+
+function testSingleFileNoPaidFallback() {
+  const values = { GEMINI_BACKEND: 'gemini_api', GEMINI_API_KEY: 'synthetic-key',
+    GEMINI_AUTO_VERTEX_FALLBACK: 'true',
+    GEMINI_VERTEX_FALLBACK_UNTIL: String(Date.now() + 60000) };
+  const writes = [];
+  let billingEnabled = false;
+  let lookupStatus = 200;
+  const generationKeys = [];
+  const context = loadCataloger({ PropertiesService: {
+    getScriptProperties: () => ({ getProperty: key => values[key] || '', getProperties: () => ({}),
+      setProperty: (...args) => writes.push(args) })
+  }, UrlFetchApp: { fetch: (url, options) => {
+    if (url.startsWith('https://generativelanguage.googleapis.com/')) {
+      generationKeys.push(options.headers['x-goog-api-key']);
+      return mockedInteractionsResponse();
+    }
+    let body;
+    let status = 200;
+    if (url.startsWith('https://apikeys.googleapis.com/')) {
+      status = lookupStatus;
+      body = { parent: 'projects/123/locations/global', name: 'projects/123/locations/global/keys/key' };
+    } else if (url.startsWith('https://cloudresourcemanager.googleapis.com/')) {
+      body = { name: 'projects/123', projectId: 'test-project' };
+    } else if (url.startsWith('https://cloudbilling.googleapis.com/')) {
+      body = { name: 'projects/test-project/billingInfo', projectId: 'test-project', billingEnabled };
+    } else { throw new Error('unexpected URL'); }
+    return { getResponseCode: () => status, getContentText: () => JSON.stringify(body) };
+  } } });
+  assert.equal(context.getEffectiveGeminiBackend_(), 'vertex_ai');
+  context.assertGeminiProjectHasNoBilling_();
+  billingEnabled = true;
+  assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id'), /could not be verified/);
+  billingEnabled = false;
+  lookupStatus = 403;
+  assert.throws(() => context.assertGeminiProjectHasNoBilling_(), /could not be verified/);
+  lookupStatus = 200;
+  const original = context.processSingleIntakeFile;
+  context.processSingleIntakeFile = id => {
+    assert.equal(id, 'synthetic-id');
+    assert.equal(context.getEffectiveGeminiBackend_(), 'gemini_api');
+    values.GEMINI_API_KEY = 'rotated-synthetic-key';
+    assert.equal(context.getGeminiExtractionApiKey_(), 'synthetic-key');
+    context.buildExtractionPrompt_ = () => 'synthetic';
+    context.describeFileForLog_ = () => ({});
+    context.logCatalogEvent_ = () => {};
+    context.callGeminiForPdfWithBackend_({ getBytes: () => [1] }, {}, '', {},
+      'gemini_api', '', null, null, 'gemini-test', false, Date.now() + 1000000);
+    assert.deepEqual(generationKeys, ['synthetic-key']);
+    values.GEMINI_API_KEY = 'synthetic-key';
+    assert.equal(context.isAutomaticVertexFallbackEnabled_(), false);
+    assert.throws(() => context.activateTemporaryVertexFallback_({}, 'quota'), /disabled/);
+    assert.throws(() => context.callGeminiForPdfWithBackend_({}, {}, '', {}, 'vertex_ai'), /disabled/);
+    const file = { getId: () => 'synthetic-id', getLastUpdated: () => new Date(123), getSize: () => 10 };
+    const state = {};
+    context.markIntakeFileProcessing_(state, file);
+    assert.equal(state['synthetic-id'].noPaidFallback, true);
+    context.recordIntakeFileOutcome_(state, file, { status: 'ERROR' });
+    assert.equal(state['synthetic-id'].noPaidFallback, true);
+    context.hasMutationJournal_ = () => false;
+    assert.equal(context.shouldProcessIntakeFile_(file, state, 'manual_retry'), false);
+    file.getLastUpdated = () => new Date(456);
+    assert.equal(context.shouldProcessIntakeFile_(file, state, 'daily'), false);
+    context.recordIntakeFileOutcome_(state, file, { status: 'ERROR' });
+    context.markIntakeFileProcessing_(state, file);
+    assert.equal(state['synthetic-id'].noPaidFallback, true);
+    assert.equal(context.shouldProcessIntakeFile_(file, state, 'daily'), false);
+    state['synthetic-id'] = { status: 'DEFERRED', noPaidFallback: true, nextRetryAt: 1,
+      overloadFailureCount: 1, deferredReason: 'gemini-api-high-demand' };
+    assert.equal(context.getDueGeminiOverloadRetryFileIds_(state, Date.now()).length, 0);
+    file.getName = () => 'synthetic.pdf';
+    file.getUrl = () => 'https://example.invalid/synthetic';
+    context.sha256ForFile_ = () => 'synthetic-hash';
+    context.extractUtilityDataWithRepair_ = () => {
+      const error = new Error('synthetic overload');
+      error.geminiOverloadDeferred = true;
+      throw error;
+    };
+    const result = context.processIntakeFile_(file, {}, '', Date.now() + 60000);
+    assert.equal(result.status, 'BLOCKED NEEDS REVIEW');
+    assert.match(result.recommendedAction, /without paid fallback/);
+    return 'processed';
+  };
+  assert.equal(context.processSingleIntakeFileWithoutPaidFallback('synthetic-id'), 'processed');
+  assert.equal(context.getEffectiveGeminiBackend_(), 'vertex_ai');
+  values.GEMINI_API_KEY = 'rotated-synthetic-key';
+  assert.equal(context.getGeminiExtractionApiKey_(), 'rotated-synthetic-key');
+  values.GEMINI_API_KEY = 'synthetic-key';
+  context.processSingleIntakeFile = () => { throw new Error('synthetic failure'); };
+  assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id'), /synthetic failure/);
+  assert.equal(context.isAutomaticVertexFallbackEnabled_(), true);
+  assert.deepEqual(writes, []);
+  values.GEMINI_BACKEND = 'vertex_ai';
+  assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id'), /requires/);
+  assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback(''), /file ID/);
+  assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id', {}), /file ID/);
+  context.processSingleIntakeFile = original;
+}
+
+testSingleFileNoPaidFallback();
 
 console.log('Utilities cataloging tests passed.');
