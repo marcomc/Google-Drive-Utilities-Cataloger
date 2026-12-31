@@ -124,6 +124,42 @@ class SourceVerificationTest(unittest.TestCase):
         self.assertTrue(verify.has_safe_numeric_quote("234,56", "total 234,56 eur"))
         self.assertFalse(verify.has_safe_numeric_quote("1", "total 1 234,56"))
 
+    def test_sheet_strings_cannot_clip_numeric_evidence(self):
+        for value, quote, printed in (
+            ("0.123", "Rate 0.123456 EUR/kWh", "Rate 0.123456 EUR/kWh"),
+            ("0.123", "0.123", "Rate 0.123456 EUR/kWh"),
+            ("234.56", "234.56", "Total 1 234.56 EUR"),
+        ):
+            draft = self.draft()
+            draft["extraction"]["sheet_values"] = [{"header": "Unit cost", "value": value}]
+            draft["evidence"]["sheet_values:Unit cost"] = quote
+            with self.assertRaises(ValueError):
+                verify.verify_draft(draft, self.text() + " " + printed, b"pdf")
+        draft = self.draft()
+        draft["extraction"]["sheet_values"] = [{"header": "Customer code", "value": "00123"}]
+        draft["evidence"]["sheet_values:Customer code"] = "Customer code 00123"
+        result = verify.verify_draft(draft, self.text() + " Customer code 00123", b"pdf")
+        self.assertEqual(result["extraction"]["sheet_values"][0]["value"], "00123")
+        for suffix in ("-AB", "+AB"):
+            draft["evidence"]["sheet_values:Customer code"] = "Customer code 00123" + suffix
+            with self.assertRaises(ValueError):
+                verify.verify_draft(draft, self.text() + " Customer code 00123" + suffix, b"pdf")
+            draft["extraction"]["sheet_values"][0]["value"] = "00123" + suffix
+            verify.verify_draft(draft, self.text() + " Customer code 00123" + suffix, b"pdf")
+            draft["extraction"]["sheet_values"][0]["value"] = "00123"
+        self.assertFalse(verify.has_safe_numeric_quote("00123-ab", "customer code 00123-abcd"))
+        self.assertFalse(verify.has_safe_numeric_quote("caffè", "codice caffè123"))
+        self.assertTrue(verify.has_safe_numeric_quote("caffè123", "codice caffè123"))
+        draft["extraction"]["sheet_values"] = [{"header": "Customer code", "value": "caffè123"}]
+        draft["evidence"]["sheet_values:Customer code"] = "Customer code caffè123"
+        text = self.text() + " Customer code caffe\u0300123"
+        verify.verify_draft(draft, text, b"pdf")
+        draft["extraction"]["sheet_values"][0]["value"] = "caff"
+        draft["evidence"]["sheet_values:Customer code"] = "caff"
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, text, b"pdf")
+        self.assertFalse(verify.has_safe_numeric_quote("q", "q\u0301123"))
+
 
 if __name__ == "__main__":
     unittest.main()

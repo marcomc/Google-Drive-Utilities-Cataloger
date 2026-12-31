@@ -7,11 +7,12 @@ import hashlib
 import json
 import re
 import subprocess
+import unicodedata
 from pathlib import Path
 
 
 def normalized(value):
-    return " ".join(str(value).split()).casefold()
+    return unicodedata.normalize("NFC", " ".join(str(value).split()).casefold())
 
 
 def numeric_tokens(quote, rate=False):
@@ -43,14 +44,26 @@ def is_quantity_field(key):
 
 def has_safe_numeric_quote(quote, text):
     """Reject evidence clipped from a larger number in the full PDF text."""
+    if not quote:
+        return False
     for match in re.finditer("(?=" + re.escape(quote) + ")", text):
         before, after = text[:match.start()], text[match.start() + len(quote):]
+        # Some combining marks have no precomposed form and are not matched by
+        # Python's word character class.
+        if (before and unicodedata.category(before[-1]).startswith("M")) or (
+            after and unicodedata.category(after[0]).startswith("M")
+        ):
+            continue
+        if (quote[0].isalpha() or quote[0] == "_") and re.search(r"[\w+−-]$", before):
+            continue
+        if (quote[-1].isalpha() or quote[-1] == "_") and re.match(r"[\w+−-]", after):
+            continue
         if re.match(r"[+−\-]?\d", quote) and (
             re.search(r"[\w.,+−-]$", before) or re.search(r"\d\s+$", before)
         ):
             continue
         if re.search(r"\d$", quote) and (
-            re.match(r"[\w.,]", after) or re.match(r"\s+\d{3}(?!\d)", after)
+            re.match(r"[\w.,+−-]", after) or re.match(r"\s+\d{3}(?!\d)", after)
         ):
             continue
         return True
@@ -147,6 +160,11 @@ def verify_draft(draft, text, pdf_bytes):
                 numeric_tokens(quote, rate=is_rate_field(key) or is_quantity_field(key)))
         else:
             matches = isinstance(value, str) and normalized(value) in normalized(quote)
+            # Sheets can normalize numeric strings into numbers. Preserve text
+            # identifiers verbatim while rejecting clipped numeric evidence.
+            if matches and key.startswith("sheet_values:"):
+                matches = (has_safe_numeric_quote(normalized(quote), normalized_text) and
+                           has_safe_numeric_quote(normalized(value), normalized(quote)))
         if not matches:
             raise ValueError("Value does not match quoted evidence: " + key)
     if not seen or not normalized_text:
