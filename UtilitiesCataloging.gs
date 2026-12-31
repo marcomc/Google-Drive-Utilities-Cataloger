@@ -5131,6 +5131,8 @@ function writeInvoiceRow_(sheet, row, layout, file, extracted) {
   // In particular, keep identifiers and the reference month as literal text.
   setCanonicalInvoiceFieldValues_(values, layout.lookup, extracted);
 
+  verifyProjectedInvoiceTotal_(sheet, row, layout, values, extracted.total, formulaColumns);
+
   Object.keys(values).forEach(function (normalizedHeader) {
     const column = layout.lookup[normalizedHeader];
     if (column && !formulaColumns[column - 1] &&
@@ -5182,6 +5184,71 @@ function writeInvoiceRow_(sheet, row, layout, file, extracted) {
       getSpreadsheetFormulaArgumentSeparator_(sheet)
     )
   );
+}
+
+// Check only formulas whose result can be established from the proposed writes.
+// Leave other formulas to the normal Sheets readback verification.
+function verifyProjectedInvoiceTotal_(sheet, row, layout, values, expectedTotal, formulaColumns) {
+  if (typeof expectedTotal !== 'number' || !Number.isFinite(expectedTotal)) { return; }
+  const totalColumn = findHeaderIndex_(layout.lookup, getHeaderAliases_('total'));
+  if (!totalColumn) { return; }
+  const formulas = sheet.getRange(row, 1, 1, layout.headers.length).getFormulas()[0];
+  if (!formulas[totalColumn - 1]) { return; }
+  const visiting = Object.create(null);
+  const evaluated = Object.create(null);
+  const evaluateColumn = function (column) {
+    if (column < 1 || column > layout.headers.length || visiting[column]) { return null; }
+    if (Object.prototype.hasOwnProperty.call(evaluated, column)) { return evaluated[column]; }
+    const formula = formulas[column - 1];
+    if (!formula) {
+      if (formulaColumns && formulaColumns[column - 1]) { return null; }
+      const value = values[normalizeHeader_(layout.headers[column - 1])];
+      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+    }
+    visiting[column] = true;
+    const expression = String(formula).toUpperCase().replace(/\s|\$/g, '');
+    const columnFor = function (reference) {
+      const match = /^([A-Z]+)([0-9]+)$/.exec(reference);
+      if (!match || Number(match[2]) !== row) { return 0; }
+      return match[1].split('').reduce(function (n, letter) {
+        return n * 26 + letter.charCodeAt(0) - 64;
+      }, 0);
+    };
+    let result = null;
+    const sum = /^=SUM\(([A-Z]+[0-9]+):([A-Z]+[0-9]+)\)$/.exec(expression);
+    if (sum) {
+      const first = columnFor(sum[1]);
+      const last = columnFor(sum[2]);
+      if (first && last >= first && last <= layout.headers.length) {
+        result = 0;
+        for (let index = first; index <= last; index += 1) {
+          const value = evaluateColumn(index);
+          if (value === null) { result = null; break; }
+          result += value;
+        }
+      }
+    } else if (/^=[+-]?[A-Z]+[0-9]+(?:[+-][A-Z]+[0-9]+)*$/.test(expression)) {
+      const terms = expression.slice(1).match(/[+-]?[A-Z]+[0-9]+/g);
+      result = 0;
+      for (const term of terms) {
+        const value = evaluateColumn(columnFor(term.replace(/^[+-]/, '')));
+        if (value === null) { result = null; break; }
+        result += term[0] === '-' ? -value : value;
+      }
+    }
+    delete visiting[column];
+    evaluated[column] = Number.isFinite(result) ? result : null;
+    return evaluated[column];
+  };
+  const projected = evaluateColumn(totalColumn);
+  if (projected !== null && Math.abs(projected - expectedTotal) > CONFIG.MONEY_TOLERANCE) {
+    throw verificationError_('Spreadsheet formula total verification failed for: ' +
+      layout.headers[totalColumn - 1], {
+      field: layout.headers[totalColumn - 1], expected: expectedTotal,
+      actual: Math.round(projected * 100) / 100, valueType: 'money',
+      tolerance: CONFIG.MONEY_TOLERANCE
+    });
+  }
 }
 
 function buildSpreadsheetHyperlinkFormula_(file, visibleText, argumentSeparator) {
@@ -5881,6 +5948,8 @@ function validateInvoiceMonetaryOverlays_(extracted, code, label) {
       return all.concat(registry[locale].headerAliases[key]);
     }, []);
     const field = readConfiguredReconciliationField_(extracted, aliases);
+    if (!field.duplicate && field.present &&
+      isContractReconciledCostHeader_(extracted, field.header)) { continue; }
     // Omission uses the canonical amount. A supplied null would suppress its
     // write, so it must fail just like a mismatched numerical overlay.
     if (field.configured && (field.duplicate || field.present &&

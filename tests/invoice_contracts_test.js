@@ -481,6 +481,52 @@ function testEnergygasSourceComponentsDriveExclusiveAllocation() {
   assert.equal(c.evaluateInvoiceContract_(inconsistent, true).valid, false);
 }
 
+function testSignedAdjustmentsInDisplayedCostColumns() {
+  const c = runtime();
+  const columns = ['Totale costi consumo', 'Sconti', 'Wi-Fi extender', 'IVA'];
+  const profile = {
+    version: 1, supplies: ['Internet'],
+    components: ['base', 'discount', 'equipment', 'net'].map(id =>
+      ({ id, ...(id === 'net' ? { reference_only: true } : {}) })),
+    checks: [
+      { total: 'net', parts: ['base', 'discount', 'equipment'] },
+      { total: 'field:total', parts: columns.slice(0, 3).map(h => 'header:' + h).concat('field:vat') }
+    ],
+    allocations: ['base', 'discount', 'equipment'].map((id, i) =>
+      ({ target: 'header:' + columns[i], parts: [id], group: 'sheet', ...(i === 0 ? { replace_from: ['net'] } : {}) }))
+  };
+  const make = (supplier, discount, equipment) => {
+    const net = 30 + discount + equipment;
+    const e = { document_type: 'Invoice', supplier, supply_type: 'Internet',
+      cost_consumption: net, cost_non_consumption: 0, vat: 0, total: net, problems: [],
+      source_components: Object.entries({ base: 30, discount, equipment, net }).map(([id, amount]) =>
+        ({ id, amount, source_evidence: 'printed' })),
+      sheet_values: [{ header: columns[0], value: net }, { header: columns[1], value: discount },
+        { header: columns[2], value: equipment }, { header: columns[3], value: 0 }] };
+    Object.defineProperty(e, 'configured_writable_headers', { value: columns });
+    c.bindInvoiceContract_(e, policy(supplier, profile));
+    return e;
+  };
+  for (const supplier of ['SUPPLIER ONE', 'SUPPLIER TWO']) {
+    for (const [discount, equipment] of [[-5, -2], [-5, 2], [0, -2]]) {
+      const e = make(supplier, discount, equipment);
+      assert.equal(c.evaluateInvoiceContract_(e, true).valid, true);
+      assert.equal(e.sheet_values[0].value, 30);
+      assert.equal(e.cost_consumption, 30 + discount + equipment);
+      assert.equal(c.validateInvoiceCostEvidence_(e).valid, true);
+    }
+  }
+  const wrong = make('SUPPLIER ONE', -5, -2);
+  wrong.source_components.find(x => x.id === 'equipment').amount = -3;
+  const before = JSON.stringify(wrong);
+  assert.equal(c.evaluateInvoiceContract_(wrong, true).valid, false);
+  assert.equal(JSON.stringify(wrong), before);
+  const unchecked = make('SUPPLIER ONE', -5, -2);
+  const noTotalCheck = { ...profile, checks: profile.checks.slice(0, 1) };
+  c.bindInvoiceContract_(unchecked, policy('SUPPLIER ONE', noTotalCheck));
+  assert.equal(c.evaluateInvoiceContract_(unchecked, true).valid, false);
+}
+testSignedAdjustmentsInDisplayedCostColumns();
 testEnergygasSourceComponentsDriveExclusiveAllocation();
 testSupplierRenamingDoesNotChangeExecution();
 testSourceContradictionsRemainBlocking();

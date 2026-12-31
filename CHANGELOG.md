@@ -9,6 +9,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.10.5] - 2026-12-31
+
+### Fixed
+
+- Allow approved invoice contracts to allocate gross cost and signed adjustments
+  to separate sheet columns when their sum independently matches the printed
+  total. Check supported sheet formulas against proposed values before writing.
+
 ## [0.10.4] - 2026-12-13
 
 ### Fixed

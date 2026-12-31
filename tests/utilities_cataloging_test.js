@@ -10929,6 +10929,132 @@ function testReviewOutcomeAcrossImportAndRecoveryLifecycle() {
 }
 testReviewOutcomeAcrossImportAndRecoveryLifecycle();
 
+function testSignedAdjustmentsBeforeSpreadsheetWrites() {
+  const f = createReviewImportLifecycleFixture();
+  const { context: c, layout, formulas, values, sheet, file, root } = f;
+  const consumption = f.indexFor('consumptionCost');
+  const total = f.indexFor('total');
+  const addHeader = header => {
+    layout.headers.push(header);
+    layout.lookup[c.normalizeHeader_(header)] = layout.headers.length;
+    values.push(''); formulas.push(''); f.formats.push('General');
+    return layout.headers.length - 1;
+  };
+  const discount = addHeader('Discount adjustment');
+  const equipment = addHeader('Equipment adjustment');
+  const letter = index => {
+    let result = '';
+    for (let n = index + 1; n; n = Math.floor((n - 1) / 26)) {
+      result = String.fromCharCode(65 + (n - 1) % 26) + result;
+    }
+    return result;
+  };
+  formulas[total] = '=' + [consumption, discount, equipment].map(i => letter(i) + '2').join('+');
+  const invoice = { ...validInvoice(), cost_consumption: 23, cost_non_consumption: 0,
+    vat: 0, total: 23, sheet_values: [
+      { header: 'Discount adjustment', value: -5 },
+      { header: 'Equipment adjustment', value: -2 }
+    ] };
+  c.extractUtilityData_ = () => ({ ...invoice });
+  const result = c.processIntakeFile_(file, root, 'policy', Date.now() + 120000);
+  assert.equal(result.status, 'ERROR', JSON.stringify(result));
+  assert.match(result.problem, /formula total verification failed/i);
+  assert.equal(result.verificationDiscrepancies[0].expected, 23);
+  assert.equal(result.verificationDiscrepancies[0].actual, 16);
+  assert.equal(result.rollbackCompleted, true);
+  assert.equal(f.isInserted(), false);
+  assert.equal(f.parentId(), 'root');
+  assert.equal(f.name(), 'invoice.pdf');
+
+  // An independently established gross amount with signed adjustments balances.
+  formulas[total] = '=' + [consumption, discount, equipment].map(i => letter(i) + '2').join('+');
+  const projected = { [c.normalizeHeader_(layout.headers[consumption])]: 30,
+    'discount adjustment': -5, 'equipment adjustment': -2 };
+  assert.doesNotThrow(() => c.verifyProjectedInvoiceTotal_(sheet, 2, layout, projected, 23));
+  projected[c.normalizeHeader_(layout.headers[consumption])] = 23;
+  assert.throws(() => c.verifyProjectedInvoiceTotal_(sheet, 2, layout, projected, 23),
+    error => error.verificationDiscrepancies[0].actual === 16);
+  formulas[total] = '=SUM(A1:A2)';
+  assert.doesNotThrow(() => c.verifyProjectedInvoiceTotal_(sheet, 2, layout, projected, 23));
+}
+testSignedAdjustmentsBeforeSpreadsheetWrites();
+
+function testSignedContractThroughIntakeProcessing() {
+  const f = createReviewImportLifecycleFixture();
+  const { context: c, layout, formulas, values, sheet } = f;
+  const column = header => {
+    let index = layout.headers.findIndex(h => c.normalizeHeader_(h) === c.normalizeHeader_(header));
+    if (index >= 0) { return index; }
+    layout.headers.push(header);
+    layout.lookup[c.normalizeHeader_(header)] = layout.headers.length;
+    values.push(''); formulas.push(''); f.formats.push('General');
+    return layout.headers.length - 1;
+  };
+  const base = f.indexFor('consumptionCost');
+  const subtotal = f.indexFor('nonConsumptionCosts');
+  const vat = f.indexFor('vat');
+  const total = f.indexFor('total');
+  const collection = column('Collection charges');
+  const discount = column('Discounts');
+  const equipment = column('Wi-Fi extender');
+  const ref = index => {
+    let result = '';
+    for (let n = index + 1; n; n = Math.floor((n - 1) / 26)) {
+      result = String.fromCharCode(65 + (n - 1) % 26) + result;
+    }
+    return result + '2';
+  };
+  formulas[subtotal] = '=' + [collection, discount, equipment].map(ref).join('+');
+  formulas[total] = '=' + [base, subtotal, vat].map(ref).join('+');
+  const getRange = sheet.getRange;
+  sheet.getRange = (...args) => {
+    const range = getRange(...args);
+    if (args[3] !== undefined) { return range; }
+    const index = args[1] - 1;
+    if (index === subtotal) {
+      return { ...range, getValue: () => [collection, discount, equipment]
+        .reduce((sum, i) => sum + Number(values[i] || 0), 0) };
+    }
+    if (index === total) {
+      return { ...range, getValue: () => Number(values[base] || 0) + Number(values[vat] || 0) +
+        [collection, discount, equipment].reduce((sum, i) => sum + Number(values[i] || 0), 0) };
+    }
+    return range;
+  };
+  const fence = String.fromCharCode(96).repeat(3);
+  const contract = c.parseInvoiceContract_(fence + 'invoice-contract\n' + JSON.stringify({
+    version: 1, supplies: ['Water'],
+    components: ['base', 'discount', 'equipment', 'net'].map(id => ({ id, reference_only: id === 'net' })),
+    checks: [
+      { total: 'net', parts: ['base', 'discount', 'equipment'] },
+      { total: 'field:total', parts: ['header:' + layout.headers[base],
+        'header:Discounts', 'header:Wi-Fi extender', 'field:vat'] }
+    ],
+    allocations: ['base', 'discount', 'equipment'].map((id, i) => ({
+      target: 'header:' + [layout.headers[base], 'Discounts', 'Wi-Fi extender'][i],
+      parts: [id], group: 'sheet', ...(i === 0 ? { replace_from: ['net'] } : {})
+    }))
+  }) + '\n' + fence);
+  c.extractUtilityData_ = () => {
+    const invoice = { ...validInvoice(), cost_consumption: 23, cost_non_consumption: 0, vat: 0, total: 23,
+      source_components: Object.entries({ base: 30, discount: -5, equipment: -2, net: 23 })
+        .map(([id, amount]) => ({ id, amount, source_evidence: 'printed' })),
+      sheet_values: [{ header: 'Collection charges', value: 0 }] };
+    Object.defineProperty(invoice, 'configured_writable_headers', { value: layout.headers });
+    Object.defineProperty(invoice, 'invoice_contract_', { value: contract });
+    assert.equal(c.evaluateInvoiceContract_(invoice, true).valid, true);
+    return invoice;
+  };
+  const result = c.processIntakeFile_(f.file, f.root, 'policy', Date.now() + 120000);
+  assert.equal(result.status, 'IMPORTED', JSON.stringify(result));
+  assert.equal(values[base], 30);
+  assert.equal(values[discount], -5);
+  assert.equal(values[equipment], -2);
+  assert.equal(sheet.getRange(2, total + 1).getValue(), 23);
+  assert.equal(f.parentId(), 'archive');
+}
+testSignedContractThroughIntakeProcessing();
+
 function testPrintedCadenceContradictionsReachValidationAndSheet() {
   for(const evidence of ['period','history','configured']) {
     const f=createInvoiceVerificationFixture('en');
