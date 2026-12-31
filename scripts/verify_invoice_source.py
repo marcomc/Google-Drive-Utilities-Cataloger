@@ -15,6 +15,10 @@ def normalized(value):
 
 
 def numeric_tokens(quote, rate=False):
+    # Do not accept the suffix of a space-grouped number as a separate value.
+    # Layout extraction can use ordinary, nonbreaking or narrow spaces.
+    if re.search(r"\d\s+\d{3}(?!\d)", quote):
+        return []
     precision = r"\d{1,12}" if rate else r"\d{1,2}"
     pattern = rf"(?<![\w.,+−-])([+−-]?\d+(?:[.,]{precision})?)(?![\w.,])"
     values = []
@@ -29,6 +33,28 @@ def numeric_tokens(quote, rate=False):
 def is_rate_field(key):
     return key == "electricity_selling_unit_rate" or bool(re.fullmatch(
         r"sheet_values:(?:unit cost|costo unitario)(?: f[123])?", key, re.IGNORECASE))
+
+
+def is_quantity_field(key):
+    return key == "electricity_consumption_quantity" or bool(re.fullmatch(
+        r"sheet_values:(?:consumption quantity(?: f[123])?|consumption f[123] quantity|"
+        r"quantity consumption f[123]|quantità consumi(?: f[123])?)", key, re.IGNORECASE))
+
+
+def has_safe_numeric_quote(quote, text):
+    """Reject evidence clipped from a larger number in the full PDF text."""
+    for match in re.finditer("(?=" + re.escape(quote) + ")", text):
+        before, after = text[:match.start()], text[match.start() + len(quote):]
+        if re.match(r"[+−\-]?\d", quote) and (
+            re.search(r"[\w.,+−-]$", before) or re.search(r"\d\s+$", before)
+        ):
+            continue
+        if re.search(r"\d$", quote) and (
+            re.match(r"[\w.,]", after) or re.match(r"\s+\d{3}(?!\d)", after)
+        ):
+            continue
+        return True
+    return False
 
 
 def date_matches(value, quote):
@@ -116,7 +142,9 @@ def verify_draft(draft, text, pdf_bytes):
         elif isinstance(value, bool):
             matches = False
         elif isinstance(value, (int, float)):
-            matches = any(token == Decimal(str(value)) for token in numeric_tokens(quote, rate=is_rate_field(key)))
+            matches = has_safe_numeric_quote(normalized(quote), normalized_text) and any(
+                token == Decimal(str(value)) for token in
+                numeric_tokens(quote, rate=is_rate_field(key) or is_quantity_field(key)))
         else:
             matches = isinstance(value, str) and normalized(value) in normalized(quote)
         if not matches:

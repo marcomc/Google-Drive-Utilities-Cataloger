@@ -97,6 +97,33 @@ class SourceVerificationTest(unittest.TestCase):
         self.assertNotIn(5.0, verify.numeric_tokens("Discount -5.00"))
         self.assertEqual(verify.numeric_tokens("1.234,56"), [])
 
+    def test_quantity_precision_and_space_grouping(self):
+        draft = self.draft()
+        draft["extraction"]["electricity_consumption_quantity"] = 0.123
+        draft["evidence"]["electricity_consumption_quantity"] = "Quantity 0.123 kWh"
+        verify.verify_draft(draft, self.text() + " Quantity 0.123 kWh", b"pdf")
+        for header in ("Consumption quantity F2", "Quantità consumi F1", "Consumption F3 quantity"):
+            self.assertTrue(verify.is_quantity_field("sheet_values:" + header))
+        self.assertFalse(verify.is_quantity_field("sheet_values:Total"))
+        for separator in (" ", "\u00a0", "\u202f", "\t", "\n"):
+            self.assertEqual(verify.numeric_tokens("Total 1" + separator + "234,56 EUR"), [])
+            self.assertEqual(verify.numeric_tokens("Rate 1" + separator + "234.56", rate=True), [])
+        draft = self.draft()
+        draft["extraction"]["total"] = 234.56
+        draft["evidence"]["total"] = "Total 1 234,56"
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text() + " Total 1 234,56", b"pdf")
+
+    def test_rejects_clipped_numeric_quotes(self):
+        for printed in ("1 234,56", "1234,56", "-234,56", "234,567"):
+            draft = self.draft()
+            draft["extraction"]["total"] = 234.56
+            draft["evidence"]["total"] = "234,56"
+            with self.assertRaises(ValueError):
+                verify.verify_draft(draft, self.text() + " Total " + printed, b"pdf")
+        self.assertTrue(verify.has_safe_numeric_quote("234,56", "total 234,56 eur"))
+        self.assertFalse(verify.has_safe_numeric_quote("1", "total 1 234,56"))
+
 
 if __name__ == "__main__":
     unittest.main()
