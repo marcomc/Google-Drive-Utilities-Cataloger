@@ -381,7 +381,9 @@ unchanged PDF checksum.
 | `processDueGeminiOverloadRetries` | Managed one-minute trigger. | Processes only due persisted model-chain, rate-limit, high-demand, or incomplete-response retries by file ID; do not run it manually to bypass the schedule. |
 | `processSingleIntakeFile(fileId)` | Controlled single-file automatic import; accepts only a PDF file ID. | Processes that intake PDF through extraction, validation, and journaled import. |
 | `previewUtilityInvoiceExtraction(fileId)` | Automatically extract and validate an intake or archived PDF within the configured root. | Uses the normal model/repair pipeline and quota accounting, without importing or changing the PDF. |
+| `processSingleIntakeFileWithoutPaidFallback(fileId)` | Owner-controlled single-file recovery. | Uses the configured Gemini Developer API and blocks Vertex fallback for this execution. Requires the Developer API as the primary backend. |
 | `processSingleIntakeFileByName(fileName)` | Owner-controlled recovery when the exact intake filename is known. | Resolves one direct-root PDF by exact name and delegates to `processSingleIntakeFile`; missing or ambiguous matches fail closed. |
+
 | `maintainGeminiModelSelections()` | Managed hourly model maintenance. | Refreshes one due provider/tier pair with a daily cooldown; preserves verified caches on failure and performs no discovery in pinned mode. |
 | `refreshGeminiModelSelectionCaches()` | Owner-controlled model maintenance, outside PDF processing. | Lists and generation-probes stable Flash-Lite and GA Flash candidates for each configured provider, then caches verified IDs for 24 hours. |
 | `migrateCatalogerReferencePeriodText` | One-time or repeatable post-release maintenance. | Converts existing non-formula reference year/month cells to literal text without changing other fields. |
@@ -393,6 +395,13 @@ unchanged PDF checksum.
 | `provisionDriveEventTransport` | Initial setup. | Ensures Pub/Sub and Drive event resources exist without replacing an active Drive event subscription. |
 | `recreateDriveEventSubscription` | Event repair after a controlled test receives no event. | Reconciles script-scoped Pub/Sub resources and replaces this automation's Drive event subscription. |
 | `removeAutomationTriggers` | Pause or retirement. | Deletes only this project's automation triggers. |
+
+The restricted entry point verifies the configured Gemini key's project has
+billing disabled using the Google API Keys, Resource Manager and Cloud Billing
+read APIs. It fails before generation if the identity, permissions or billing
+state cannot be verified. No APIs or billing settings are enabled by this
+check. An interrupted or blocked restricted run requires an explicit retry
+through the same entry point. Pending reports must be resolved first.
 
 To adopt selected charts, invoke `adoptCatalogerChartPoints` through the
 owner-only Apps Script Execution API with one object parameter containing the

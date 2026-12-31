@@ -1,5 +1,9 @@
+// Execution-local restriction for an owner-requested single-file run.
+var catalogerNoPaidFallback_ = false;
+var catalogerVerifiedGeminiKey_ = '';
+
 const CONFIG = Object.freeze({
-  APP_VERSION: '0.10.5',
+  APP_VERSION: '0.10.6',
   // Bootstrap fallback for explicit pins; automatic selection is the default
   // for new installations and resolves each provider's catalog independently.
   DEFAULT_MODEL: 'gemini-3.5-flash-lite',
@@ -346,7 +350,16 @@ function getGeminiBackend_() {
   return backend;
 }
 
+function getGeminiExtractionApiKey_() {
+  if (catalogerNoPaidFallback_) {
+    if (!catalogerVerifiedGeminiKey_) { throw new Error('Verified Gemini key is unavailable.'); }
+    return catalogerVerifiedGeminiKey_;
+  }
+  return getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_API_KEY);
+}
+
 function isAutomaticVertexFallbackEnabled_() {
+  if (catalogerNoPaidFallback_) { return false; }
   return getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_AUTO_VERTEX_FALLBACK) === 'true';
 }
 

@@ -8,6 +8,7 @@ const requiredEntrypoints = Object.freeze([
   "retryFailedUtilitiesCataloging",
   "processSingleIntakeFile",
   "processSingleIntakeFileByName",
+  "processSingleIntakeFileWithoutPaidFallback",
   "previewUtilityInvoiceExtraction",
   "getSetupStatus",
   "getApplicationVersion",

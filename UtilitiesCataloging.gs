@@ -175,15 +175,28 @@ function processSingleIntakeFile(fileId) {
   if (arguments.length !== 1) {
     throw new Error('Only a PDF file ID is accepted; extraction must be automatic.');
   }
+  return processSingleIntakeFileWithDeadline_(fileId, deadlineAt);
+}
+
+function processSingleIntakeFileWithDeadline_(fileId, deadlineAt) {
   assertCatalogConfiguration_();
   return withCatalogProcessingLock_('manual', function () {
-    return processSingleIntakeFileWithinLock_(
-      fileId, deadlineAt
-    );
+    if (catalogerNoPaidFallback_) { assertGeminiPdfRequestBudget_(deadlineAt); }
+    return processSingleIntakeFileWithinLock_(fileId, deadlineAt);
   });
 }
 
 function processSingleIntakeFileWithinLock_(fileId, deadlineAt) {
+    if (catalogerNoPaidFallback_) {
+      const properties = PropertiesService.getScriptProperties().getProperties();
+      const prefix = CONFIG.PROPERTY_KEYS.PENDING_REPORT_PREFIX;
+      const snapshotPrefix = CONFIG.PROPERTY_KEYS.PENDING_REPORT_SNAPSHOT_PREFIX;
+      if (Object.keys(properties).some(function (key) {
+        return key.indexOf(prefix) === 0 && key.indexOf(snapshotPrefix) !== 0;
+      })) {
+        throw new Error('Pending catalog reports must be resolved before a restricted run.');
+      }
+    }
     const rootFolder = DriveApp.getFolderById(getRootFolderId_());
 
     if (hasMutationJournal_(fileId)) {
@@ -205,6 +218,9 @@ function processSingleIntakeFileWithinLock_(fileId, deadlineAt) {
     logCatalogEvent_('single-file-processing-start', describeFileForLog_(file));
     const state = loadIntakeFileState_();
     const previous = state[file.getId()];
+    if (previous && previous.noPaidFallback === true && !catalogerNoPaidFallback_) {
+      throw new Error('Use the single-file no-paid-fallback entry point for this PDF.');
+    }
     if (isGeminiOverloadRetryState_(previous) &&
       previous.fingerprint === intakeFileFingerprint_(file)) {
       throw new Error(
@@ -229,6 +245,82 @@ function processSingleIntakeFileWithinLock_(fileId, deadlineAt) {
     logCatalogResult_(file, result);
     finalizeCatalogResults_(state, [result]);
     return result;
+}
+
+/**
+ * Process one intake PDF without using the paid Vertex fallback.
+ * The restriction applies only to this execution and never changes settings.
+ */
+function processSingleIntakeFileWithoutPaidFallback(fileId) {
+  const deadlineAt = Date.now() + CONFIG.MAX_RUNTIME_MS;
+  if (arguments.length !== 1 || typeof fileId !== 'string' || !fileId.trim()) {
+    throw new Error('Exactly one PDF file ID is required.');
+  }
+  if (getGeminiBackend_() !== 'gemini_api') {
+    throw new Error('The single-file no-paid-fallback run requires the Gemini Developer API.');
+  }
+  const verifiedKey = assertGeminiProjectHasNoBilling_(deadlineAt);
+  const previous = catalogerNoPaidFallback_;
+  const previousKey = catalogerVerifiedGeminiKey_;
+  catalogerNoPaidFallback_ = true;
+  catalogerVerifiedGeminiKey_ = verifiedKey;
+  try {
+    return processSingleIntakeFileWithDeadline_(fileId, deadlineAt);
+  } finally {
+    catalogerNoPaidFallback_ = previous;
+    catalogerVerifiedGeminiKey_ = previousKey;
+  }
+}
+
+/**
+ * Verify the configured Developer API key belongs to a project without an
+ * enabled billing account. Never log the key, request URL or provider body.
+ */
+function assertGeminiProjectHasNoBilling_(deadlineAt) {
+  const key = getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_API_KEY);
+  if (!key) { throw new Error('The Gemini API key is not configured.'); }
+  try {
+    const token = ScriptApp.getOAuthToken();
+    const options = { method: 'get', headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true, followRedirects: false };
+    assertGeminiPdfRequestBudget_(deadlineAt);
+    const lookup = UrlFetchApp.fetch(
+      'https://apikeys.googleapis.com/v2/keys:lookupKey?keyString=' + encodeURIComponent(key),
+      options
+    );
+    if (lookup.getResponseCode() !== 200) { throw new Error('lookup'); }
+    const identity = JSON.parse(lookup.getContentText());
+    const match = /^projects\/(\d+)\/locations\/global$/.exec(identity.parent || '');
+    if (!match || typeof identity.name !== 'string' ||
+      identity.name.indexOf(identity.parent + '/keys/') !== 0) { throw new Error('identity'); }
+    assertGeminiPdfRequestBudget_(deadlineAt);
+    const project = UrlFetchApp.fetch(
+      'https://cloudresourcemanager.googleapis.com/v3/projects/' + match[1], options
+    );
+    if (project.getResponseCode() !== 200) { throw new Error('project'); }
+    const projectInfo = JSON.parse(project.getContentText());
+    if (projectInfo.name !== 'projects/' + match[1] ||
+      typeof projectInfo.projectId !== 'string' || !projectInfo.projectId) {
+      throw new Error('project identity');
+    }
+    assertGeminiPdfRequestBudget_(deadlineAt);
+    const billing = UrlFetchApp.fetch(
+      'https://cloudbilling.googleapis.com/v1/projects/' + match[1] + '/billingInfo',
+      options
+    );
+    if (billing.getResponseCode() !== 200) { throw new Error('billing'); }
+    const info = JSON.parse(billing.getContentText());
+    if (info.projectId !== projectInfo.projectId ||
+      info.name !== 'projects/' + projectInfo.projectId + '/billingInfo' &&
+      info.name !== 'projects/' + match[1] + '/billingInfo') {
+      throw new Error('billing identity');
+    }
+    if (info.billingEnabled !== false || info.billingAccountName) { throw new Error('billing enabled'); }
+  } catch (error) {
+    if (error && error.extractionRepairDeferred) { throw error; }
+    throw new Error('A billing-disabled Gemini API project could not be verified. No generation was started.');
+  }
+  return key;
 }
 
 /**
@@ -503,6 +595,7 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
       extracted: extracted,
       extractionValidated: state.extractionValidated,
       failureStage: state.failureStage,
+      noPaidFallback: catalogerNoPaidFallback_ === true,
       updatedAt: Date.now()
     });
     state.mutationJournalStarted = true;
@@ -591,6 +684,11 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
     );
   } catch (error) {
     if (error && error.geminiOverloadDeferred === true) {
+      if (catalogerNoPaidFallback_) {
+        return buildVerifyResult_(file, null,
+          'The Gemini Developer API is unavailable for this restricted run.',
+          'Retry this file explicitly without paid fallback when the API is available.');
+      }
       return buildGeminiOverloadDeferredResult_(file, error);
     }
     if (error && error.extractionRepairDeferred === true &&
@@ -1935,6 +2033,9 @@ function callGeminiForPdfWithBackend_(blob, sheetHeadersBySupply,
   driveAgentsPolicy, file, backend, fallbackReason, repairContext,
   retryContext, modelOverride, developerModelFallbackEnabled,
   deadlineAt) {
+  if (catalogerNoPaidFallback_ && backend !== 'gemini_api') {
+    throw new Error('Paid backend use is disabled for this execution.');
+  }
   assertGeminiPdfRequestBudget_(deadlineAt);
   const isVertexAi = backend === 'vertex_ai';
   if (isVertexAi && !modelOverride &&
@@ -2036,7 +2137,7 @@ function callGeminiForPdfWithBackend_(blob, sheetHeadersBySupply,
       requestOptions.headers = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() };
     } else {
       requestOptions.headers = {
-        'x-goog-api-key': getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_API_KEY)
+        'x-goog-api-key': getGeminiExtractionApiKey_()
       };
     }
     assertGeminiPdfRequestBudget_(deadlineAt);
@@ -2719,6 +2820,9 @@ function getGeminiVertexFallbackReason_(response) {
 }
 
 function activateTemporaryVertexFallback_(file, reason) {
+  if (catalogerNoPaidFallback_) {
+    throw new Error('Paid fallback is disabled for this execution.');
+  }
   const properties = PropertiesService.getScriptProperties();
   const propertyKey = CONFIG.PROPERTY_KEYS.GEMINI_VERTEX_FALLBACK_UNTIL;
   const fallbackUntil = Date.now() + CONFIG.GEMINI_VERTEX_FALLBACK_COOLDOWN_MS;
@@ -6357,6 +6461,8 @@ function shouldProcessIntakeFile_(file, state, triggerSource) {
   }
   const previous = state[file.getId()];
   const fingerprint = intakeFileFingerprint_(file);
+  // Keep the restriction for this file identity through recovery and changes.
+  if (previous && previous.noPaidFallback === true) { return false; }
   if (!previous || previous.fingerprint !== fingerprint) {
     return true;
   }
@@ -6379,6 +6485,7 @@ function getDueGeminiOverloadRetryFileIds_(state, now) {
   const retryAt = Number(now);
   return Object.keys(state).filter(function (fileId) {
     const entry = state[fileId];
+    if (entry && entry.noPaidFallback === true) { return false; }
     const isDueDeferredState = isGeminiOverloadDeferredState_(entry);
     const isExpiredRetryLease = isGeminiOverloadRetryLease_(entry, retryAt);
     return (isDueDeferredState || isExpiredRetryLease) && entry.nextRetryAt <= retryAt;
@@ -6434,6 +6541,9 @@ function markIntakeFileProcessing_(state, file, overloadFailureCount, nextRetryA
       processing.nextGeminiModel = nextGeminiModel;
     }
   }
+  if (catalogerNoPaidFallback_ || (state[file.getId()] || {}).noPaidFallback === true) {
+    processing.noPaidFallback = true;
+  }
   state[file.getId()] = processing;
 }
 
@@ -6451,6 +6561,9 @@ function recordIntakeFileOutcome_(state, file, result) {
     if (isGeminiRetryModel_(result.nextGeminiModel)) {
       outcome.nextGeminiModel = result.nextGeminiModel;
     }
+  }
+  if (catalogerNoPaidFallback_ || (state[file.getId()] || {}).noPaidFallback === true) {
+    outcome.noPaidFallback = true;
   }
   state[file.getId()] = outcome;
 }
@@ -6684,6 +6797,9 @@ function recoverMutationJournalForFile_(
   }
   try {
     journal = JSON.parse(raw);
+    if (journal && journal.noPaidFallback === true) {
+      state[fileId] = Object.assign({}, state[fileId] || {}, { noPaidFallback: true });
+    }
     hydrateMutationJournalPayload_(properties, fileId, journal);
     if (!journal || typeof journal !== 'object' || Array.isArray(journal)) {
       throw new Error('The mutation journal is not a JSON object.');

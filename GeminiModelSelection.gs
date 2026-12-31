@@ -209,8 +209,7 @@ function listGeminiDeveloperFlashCandidates_() {
 
 function listGeminiDeveloperFlashCandidatesByTier_(tier, suppliedApiKey,
   deadlineAt) {
-  const apiKey = suppliedApiKey ||
-    getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_API_KEY);
+  const apiKey = suppliedApiKey || getGeminiExtractionApiKey_();
   if (!apiKey) {
     throw new Error('Gemini Developer API key is required for model discovery.');
   }
