@@ -1,4 +1,5 @@
 import importlib.util
+from decimal import Decimal
 import pathlib
 import unittest
 from unittest.mock import patch, Mock
@@ -77,6 +78,19 @@ class SourceVerificationTest(unittest.TestCase):
         draft["evidence"]["source_components:second"] = "-2.00"
         with self.assertRaises(ValueError):
             verify.verify_draft(draft, self.text().rsplit(" Device", 1)[0], b"pdf")
+
+    def test_unit_rates_preserve_precision_without_accepting_grouping(self):
+        self.assertIn(Decimal("0.123456"), verify.numeric_tokens("Rate 0.123456 EUR/kWh", rate=True))
+        self.assertIn(Decimal("0.123456"), verify.numeric_tokens("Rate 0,123456 EUR/kWh", rate=True))
+        self.assertEqual(verify.numeric_tokens("Rate 1.234", rate=True), [])
+        self.assertEqual(verify.numeric_tokens("Amount 0.123456"), [])
+        draft = self.draft()
+        draft["extraction"]["electricity_selling_unit_rate"] = 0.1234569
+        draft["evidence"]["electricity_selling_unit_rate"] = "Rate 0.123456"
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text() + " Rate 0.123456", b"pdf")
+        self.assertTrue(verify.is_rate_field("sheet_values:Costo unitario F2"))
+        self.assertFalse(verify.is_rate_field("sheet_values:Total"))
 
     def test_rejects_ambiguous_numbers_and_dates(self):
         self.assertFalse(verify.date_matches("2026-12-31", "01/12/2026"))

@@ -2,6 +2,7 @@
 """Bind a reviewed invoice transcription to locally extracted PDF text."""
 import argparse
 import datetime
+from decimal import Decimal
 import hashlib
 import json
 import re
@@ -13,10 +14,21 @@ def normalized(value):
     return " ".join(str(value).split()).casefold()
 
 
-def numeric_tokens(quote):
-    pattern = r"(?<![\w.,+−-])([+−-]?\d+(?:[.,]\d{1,2})?)(?![\w.,])"
-    return [float(token.replace("−", "-").replace(",", "."))
-            for token in re.findall(pattern, quote)]
+def numeric_tokens(quote, rate=False):
+    precision = r"\d{1,12}" if rate else r"\d{1,2}"
+    pattern = rf"(?<![\w.,+−-])([+−-]?\d+(?:[.,]{precision})?)(?![\w.,])"
+    values = []
+    for token in re.findall(pattern, quote):
+        # A three-digit suffix after a nonzero short integer may be grouping.
+        if rate and re.fullmatch(r"[+−-]?[1-9]\d{0,2}[.,]\d{3}", token):
+            continue
+        values.append(Decimal(token.replace("−", "-").replace(",", ".")))
+    return values
+
+
+def is_rate_field(key):
+    return key == "electricity_selling_unit_rate" or bool(re.fullmatch(
+        r"sheet_values:(?:unit cost|costo unitario)(?: f[123])?", key, re.IGNORECASE))
 
 
 def date_matches(value, quote):
@@ -104,7 +116,7 @@ def verify_draft(draft, text, pdf_bytes):
         elif isinstance(value, bool):
             matches = False
         elif isinstance(value, (int, float)):
-            matches = any(abs(token - value) < 0.000001 for token in numeric_tokens(quote))
+            matches = any(token == Decimal(str(value)) for token in numeric_tokens(quote, rate=is_rate_field(key)))
         else:
             matches = isinstance(value, str) and normalized(value) in normalized(quote)
         if not matches:
