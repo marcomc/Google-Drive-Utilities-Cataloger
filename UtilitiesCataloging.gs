@@ -593,6 +593,12 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
     if (error && error.geminiOverloadDeferred === true) {
       return buildGeminiOverloadDeferredResult_(file, error);
     }
+    if (error && error.extractionRepairDeferred === true &&
+      error.extractionSnapshot) {
+      state.extracted = error.extractionSnapshot;
+      state.failureStage = getExtractionValidationFailureStage_(
+        error.extractionValidation && error.extractionValidation.stage);
+    }
     rollbackProcessingMutations_(file, rootFolder, originalName, state);
     state.verificationDiscrepancies = error.verificationDiscrepancies ||
       (error.formulaVerification ? [error.formulaVerification] : []);
@@ -611,7 +617,10 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
       errorCategory: errorCategory,
       failureStage: state.failureStage || 'unknown'
     });
+    const validationProblem = error.extractionRepairDeferred === true &&
+      error.extractionValidation && error.extractionValidation.problem;
     const errorResult = buildErrorResult_(file, errorMessage,
+        (validationProblem ? validationProblem + ' ' : '') +
         'No further automatic changes were attempted. Verify the file state using the supplied link.',
         originalName, state);
     errorResult.keepMutationJournal = state.rollbackErrors.length > 0;
@@ -1163,6 +1172,25 @@ function blankAccessoryInvoiceValues_(extracted) {
 }
 
 /** Read-only, bounded guidance. A source link alone never qualifies a row. */
+function getInvoiceRepairSupplyContextCached_(extracted, deadlineAt, cache) {
+  if (!cache) {
+    return buildInvoiceRepairSupplyContext_(extracted, deadlineAt);
+  }
+  const key = JSON.stringify(['original_file_id', 'document_type', 'supply_type',
+    'supplier', 'account_holder', 'address_evidence', 'issue_date'].map(function (field) {
+    return extracted && extracted[field] || '';
+  }));
+  if (cache.key === key && cache.context) {
+    return cache.context;
+  }
+  const context = buildInvoiceRepairSupplyContext_(extracted, deadlineAt);
+  if (context.state === 'available') {
+    cache.key = key;
+    cache.context = context;
+  }
+  return context;
+}
+
 function buildInvoiceRepairSupplyContext_(extracted, deadlineAt) {
   if (!extracted || extracted.document_type !== 'Invoice' ||
     typeof SpreadsheetApp === 'undefined' || typeof SpreadsheetApp.openById !== 'function' ||
@@ -1285,7 +1313,9 @@ function extractUtilityDataWithRepair_(file, driveAgentsPolicy, deadlineAt,
   let validation = null;
   let maxAiCalls = CONFIG.EXTRACTION_MAX_AI_CALLS;
   let escalationModel = '';
+  const historyCache = {};
 
+  try {
   for (let attempt = 1; attempt <= maxAiCalls;
     attempt += 1) {
     if (attempt > 1) {
@@ -1293,7 +1323,7 @@ function extractUtilityDataWithRepair_(file, driveAgentsPolicy, deadlineAt,
     }
     try {
       extracted = extractUtilityData_(file, driveAgentsPolicy, repairContext,
-        retryContext, repairDeadlineAt);
+        retryContext, repairDeadlineAt, historyCache);
       lastValidExtraction = buildExtractionRepairSnapshot_(extracted);
       blankAccessoryInvoiceValues_(extracted);
       validation = validateExtractedUtilityDataForImport_(extracted, {
@@ -1422,7 +1452,8 @@ function extractUtilityDataWithRepair_(file, driveAgentsPolicy, deadlineAt,
       previousExtraction: buildExtractionRepairSnapshot_(extracted),
       feedback: feedback,
       history: history.slice(),
-      supplyContext: buildInvoiceRepairSupplyContext_(extracted, repairDeadlineAt),
+      supplyContext: getInvoiceRepairSupplyContextCached_(extracted, repairDeadlineAt,
+        historyCache),
       maxAttempts: maxAiCalls,
       modelOverride: escalationModel
     };
@@ -1438,6 +1469,13 @@ function extractUtilityDataWithRepair_(file, driveAgentsPolicy, deadlineAt,
   }
 
   return { extracted: extracted, validation: validation };
+  } catch (error) {
+    if (error && error.extractionRepairDeferred === true && lastValidExtraction) {
+      error.extractionSnapshot = lastValidExtraction;
+      error.extractionValidation = validation;
+    }
+    throw error;
+  }
 }
 
 function assertExtractionRepairBudget_(file, deadlineAt, nextAttempt, validation) {
@@ -1570,7 +1608,7 @@ function buildExtractionRepairSnapshot_(extracted) {
 }
 
 function extractUtilityData_(file, driveAgentsPolicy, repairContext,
-  retryContext, deadlineAt) {
+  retryContext, deadlineAt, historyCache) {
   const blob = file.getBlob();
   const headersBySupply = getSheetHeadersBySupply_();
   const response = callGeminiForPdf_(blob, headersBySupply, driveAgentsPolicy,
@@ -1608,7 +1646,7 @@ function extractUtilityData_(file, driveAgentsPolicy, repairContext,
     ),
     enumerable: false
   });
-  inferInvoiceFrequency_(normalized, deadlineAt);
+  inferInvoiceFrequency_(normalized, deadlineAt, historyCache);
   applyApprovedProfileFieldDefaults_(normalized, headersBySupply[normalized.supply_type] || []);
   try {
     normalized.sheet_values = normalizeSheetValues_(normalized.sheet_values);
@@ -5093,6 +5131,8 @@ function writeInvoiceRow_(sheet, row, layout, file, extracted) {
   // In particular, keep identifiers and the reference month as literal text.
   setCanonicalInvoiceFieldValues_(values, layout.lookup, extracted);
 
+  verifyProjectedInvoiceTotal_(sheet, row, layout, values, extracted.total, formulaColumns);
+
   Object.keys(values).forEach(function (normalizedHeader) {
     const column = layout.lookup[normalizedHeader];
     if (column && !formulaColumns[column - 1] &&
@@ -5144,6 +5184,71 @@ function writeInvoiceRow_(sheet, row, layout, file, extracted) {
       getSpreadsheetFormulaArgumentSeparator_(sheet)
     )
   );
+}
+
+// Check only formulas whose result can be established from the proposed writes.
+// Leave other formulas to the normal Sheets readback verification.
+function verifyProjectedInvoiceTotal_(sheet, row, layout, values, expectedTotal, formulaColumns) {
+  if (typeof expectedTotal !== 'number' || !Number.isFinite(expectedTotal)) { return; }
+  const totalColumn = findHeaderIndex_(layout.lookup, getHeaderAliases_('total'));
+  if (!totalColumn) { return; }
+  const formulas = sheet.getRange(row, 1, 1, layout.headers.length).getFormulas()[0];
+  if (!formulas[totalColumn - 1]) { return; }
+  const visiting = Object.create(null);
+  const evaluated = Object.create(null);
+  const evaluateColumn = function (column) {
+    if (column < 1 || column > layout.headers.length || visiting[column]) { return null; }
+    if (Object.prototype.hasOwnProperty.call(evaluated, column)) { return evaluated[column]; }
+    const formula = formulas[column - 1];
+    if (!formula) {
+      if (formulaColumns && formulaColumns[column - 1]) { return null; }
+      const value = values[normalizeHeader_(layout.headers[column - 1])];
+      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+    }
+    visiting[column] = true;
+    const expression = String(formula).toUpperCase().replace(/\s|\$/g, '');
+    const columnFor = function (reference) {
+      const match = /^([A-Z]+)([0-9]+)$/.exec(reference);
+      if (!match || Number(match[2]) !== row) { return 0; }
+      return match[1].split('').reduce(function (n, letter) {
+        return n * 26 + letter.charCodeAt(0) - 64;
+      }, 0);
+    };
+    let result = null;
+    const sum = /^=SUM\(([A-Z]+[0-9]+):([A-Z]+[0-9]+)\)$/.exec(expression);
+    if (sum) {
+      const first = columnFor(sum[1]);
+      const last = columnFor(sum[2]);
+      if (first && last >= first && last <= layout.headers.length) {
+        result = 0;
+        for (let index = first; index <= last; index += 1) {
+          const value = evaluateColumn(index);
+          if (value === null) { result = null; break; }
+          result += value;
+        }
+      }
+    } else if (/^=[+-]?[A-Z]+[0-9]+(?:[+-][A-Z]+[0-9]+)*$/.test(expression)) {
+      const terms = expression.slice(1).match(/[+-]?[A-Z]+[0-9]+/g);
+      result = 0;
+      for (const term of terms) {
+        const value = evaluateColumn(columnFor(term.replace(/^[+-]/, '')));
+        if (value === null) { result = null; break; }
+        result += term[0] === '-' ? -value : value;
+      }
+    }
+    delete visiting[column];
+    evaluated[column] = Number.isFinite(result) ? result : null;
+    return evaluated[column];
+  };
+  const projected = evaluateColumn(totalColumn);
+  if (projected !== null && Math.abs(projected - expectedTotal) > CONFIG.MONEY_TOLERANCE) {
+    throw verificationError_('Spreadsheet formula total verification failed for: ' +
+      layout.headers[totalColumn - 1], {
+      field: layout.headers[totalColumn - 1], expected: expectedTotal,
+      actual: Math.round(projected * 100) / 100, valueType: 'money',
+      tolerance: CONFIG.MONEY_TOLERANCE
+    });
+  }
 }
 
 function buildSpreadsheetHyperlinkFormula_(file, visibleText, argumentSeparator) {
@@ -5843,6 +5948,8 @@ function validateInvoiceMonetaryOverlays_(extracted, code, label) {
       return all.concat(registry[locale].headerAliases[key]);
     }, []);
     const field = readConfiguredReconciliationField_(extracted, aliases);
+    if (!field.duplicate && field.present &&
+      isContractReconciledCostHeader_(extracted, field.header)) { continue; }
     // Omission uses the canonical amount. A supplied null would suppress its
     // write, so it must fail just like a mismatched numerical overlay.
     if (field.configured && (field.duplicate || field.present &&
@@ -6008,10 +6115,10 @@ function inferFrequencyFromPeriod_(extracted) {
   return { 1: 'monthly', 2: 'bimonthly', 3: 'quarterly', 4: 'four_monthly' }[months] || '';
 }
 
-function getHistoricalInvoiceFrequencyEvidence_(extracted, deadlineAt) {
+function getHistoricalInvoiceFrequencyEvidence_(extracted, deadlineAt, historyCache) {
   try {
-    const context = buildInvoiceRepairSupplyContext_(extracted,
-      Number(deadlineAt) || Date.now() + CONFIG.MAX_RUNTIME_MS);
+    const context = getInvoiceRepairSupplyContextCached_(extracted,
+      Number(deadlineAt) || Date.now() + CONFIG.MAX_RUNTIME_MS, historyCache);
     if (['unavailable', 'history-budget-limited', 'history-candidate-limited']
       .indexOf(context.state) >= 0) {
       return { state: 'unavailable', frequency: '' };
@@ -6081,7 +6188,7 @@ function getConfiguredInvoiceFrequency_(extracted) {
   }
 }
 
-function inferInvoiceFrequency_(extracted, deadlineAt) {
+function inferInvoiceFrequency_(extracted, deadlineAt, historyCache) {
   if (!extracted || extracted.document_type !== 'Invoice') {
     return;
   }
@@ -6093,7 +6200,7 @@ function inferInvoiceFrequency_(extracted, deadlineAt) {
   const printedFrequency = extracted.frequency ? normalizeExplicitInvoiceFrequency_(extracted.frequency) : '';
   const periodFrequency = inferFrequencyFromPeriod_(extracted);
   const configuredFrequency = getConfiguredInvoiceFrequency_(extracted);
-  const historicalEvidence = getHistoricalInvoiceFrequencyEvidence_(extracted, deadlineAt);
+  const historicalEvidence = getHistoricalInvoiceFrequencyEvidence_(extracted, deadlineAt, historyCache);
   const candidate = printedFrequency || periodFrequency || configuredFrequency || historicalEvidence.frequency || '';
   const evidence = [printedFrequency, periodFrequency, configuredFrequency, historicalEvidence.frequency].filter(Boolean);
   const conflicting = historicalEvidence.state === 'conflict' || evidence.some(function (frequency) {

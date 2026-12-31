@@ -3401,6 +3401,136 @@ function testExtractionRepairLoopDefersWhenSharedRuntimeBudgetIsLow() {
   assert.equal(JSON.stringify(events).includes('Missing identifier'), false);
 }
 
+function testRepairHistoryIsReusedOnlyForMatchingInvoiceEvidence() {
+  const context = loadCataloger();
+  let reads = 0;
+  context.buildInvoiceRepairSupplyContext_ = (invoice) => {
+    reads += 1;
+    return { state: 'available', previousInvoices: [{ Frequency: 'monthly' }],
+      supplier: invoice.supplier };
+  };
+  const invoice = { ...validInvoice(), supplier: 'SUPPLIER',
+    original_file_id: 'file', address_evidence: 'first address' };
+  const cache = {};
+  const a = context.getInvoiceRepairSupplyContextCached_(invoice, 100000, cache);
+  const b = context.getInvoiceRepairSupplyContextCached_({ ...invoice }, 100000, cache);
+  assert.equal(reads, 1, 'same invoice must not repeat remote history reads');
+  assert.equal(a, b);
+  context.getInvoiceRepairSupplyContextCached_({ ...invoice, address_evidence: 'other address' }, 100000, cache);
+  assert.equal(reads, 2, 'changed identity requires fresh evidence');
+  context.getInvoiceRepairSupplyContextCached_({ ...invoice, issue_date: '2027-01-01' }, 100000, cache);
+  assert.equal(reads, 3, 'changed date requires fresh history');
+  for (const [field, value] of Object.entries({ original_file_id: 'other', document_type: 'Report',
+    supply_type: 'Water', supplier: 'OTHER', account_holder: 'Someone else' })) {
+    const before = reads;
+    context.getInvoiceRepairSupplyContextCached_({ ...invoice, [field]: value }, 100000, cache);
+    assert.equal(reads, before + 1, `changed ${field} requires fresh history`);
+  }
+  for (const state of ['unavailable', 'target-missing', 'history-incomplete',
+    'history-budget-limited', 'history-candidate-limited', 'unknown']) {
+    const before = reads;
+    context.buildInvoiceRepairSupplyContext_ = () => {
+      reads += 1;
+      return reads === before + 1 ? { state, previousInvoices: [] } :
+        { state: 'available', previousInvoices: [{ Frequency: 'monthly' }] };
+    };
+    const incompleteCache = {};
+    assert.equal(context.getInvoiceRepairSupplyContextCached_(invoice, 100000,
+      incompleteCache).state, state);
+    const recovered = context.getInvoiceRepairSupplyContextCached_(invoice, 100000,
+      incompleteCache);
+    assert.equal(reads, before + 2, `${state} must be read again`);
+    assert.equal(recovered.state, 'available');
+    assert.equal(recovered.previousInvoices.length, 1);
+  }
+}
+testRepairHistoryIsReusedOnlyForMatchingInvoiceEvidence();
+
+function testRepairLoopSharesHistoryWithoutSkippingValidation() {
+  const context = loadCataloger();
+  let reads = 0;
+  let calls = 0;
+  const invoice = { ...validInvoice(), original_file_id: 'file',
+    address_evidence: 'the address', supplier: 'SUPPLIER' };
+  context.buildInvoiceRepairSupplyContext_ = () => {
+    reads += 1;
+    return { state: 'available', previousInvoices: [{ Frequency: 'monthly' }] };
+  };
+  context.getHeaderAliases_ = () => ['Frequency'];
+  context.extractUtilityData_ = (_file, _policy, repair, _retry, deadline, cache) => {
+    calls += 1;
+    const history = context.getHistoricalInvoiceFrequencyEvidence_(invoice, deadline, cache);
+    assert.equal(history.frequency, 'monthly');
+    if (repair) assert.equal(repair.supplyContext.previousInvoices.length, 1);
+    return { ...invoice };
+  };
+  context.validateExtractedUtilityDataForImport_ = () => calls === 1 ?
+    context.invalidExtraction_('Mismatch', 'Check', { code: 'invoice_cost_reconciliation_mismatch',
+      fields: ['total'], repairable: true }) : { valid: true };
+  context.logCatalogEvent_ = () => {};
+  const result = context.extractUtilityDataWithRepair_({ getId: () => 'file' }, 'policy');
+  assert.equal(result.validation.valid, true);
+  assert.equal(calls, 2);
+  assert.equal(reads, 1, 'normalization and repair reuse only this execution history');
+}
+testRepairLoopSharesHistoryWithoutSkippingValidation();
+
+function testDeadlineDuringRepairPreservesRejectedSnapshotForReport() {
+  let now = 1000;
+  const context = loadCataloger({ Date: { now: () => now },
+    console: { ...console, error: () => {} } });
+  const file = { getId: () => 'deadline-file', getName: () => 'invoice.pdf',
+    getUrl: () => 'https://drive.test/deadline-file', getSize: () => 10 };
+  context.sha256ForFile_ = () => 'hash';
+  context.extractUtilityData_ = () => {
+    now = 56001;
+    return { ...validInvoice(), identifier: 'INV-PREVIOUS', total: 99 };
+  };
+  context.validateExtractedUtilityDataForImport_ = () =>
+    context.invalidExtraction_('Costs do not reconcile.', 'Check printed costs.', {
+      code: 'invoice_cost_reconciliation_mismatch', fields: ['total'], repairable: true
+    });
+  context.logCatalogEvent_ = () => {};
+  const result = context.processIntakeFile_(file, {}, 'policy', 100001);
+  assert.equal(result.status, 'ERROR');
+  assert.equal(result.extractionValidated, false);
+  assert.equal(result.extracted.identifier, 'INV-PREVIOUS');
+  assert.match(result.problem, /execution time is nearly exhausted/);
+  assert.match(result.recommendedAction, /Costs do not reconcile/);
+  assert.match(context.getExtractionSnapshotForErrorResult_(result), /INV-PREVIOUS/);
+}
+testDeadlineDuringRepairPreservesRejectedSnapshotForReport();
+
+function testDeadlineInsideRepairRequestPreservesPriorSnapshot() {
+  const context = loadCataloger({ console: { ...console, error: () => {} } });
+  let calls = 0;
+  const file = { getId: () => 'file', getName: () => 'invoice.pdf',
+    getUrl: () => 'https://drive.test/file', getSize: () => 10 };
+  context.sha256ForFile_ = () => 'hash';
+  context.extractUtilityData_ = () => {
+    calls += 1;
+    if (calls === 2) {
+      const error = new Error('Gemini generation was deferred because execution time is nearly exhausted.');
+      error.extractionRepairDeferred = true;
+      throw error;
+    }
+    return { ...validInvoice(), identifier: 'INV-PRIOR', total: 99 };
+  };
+  context.validateExtractedUtilityDataForImport_ = () =>
+    context.invalidExtraction_('Costs do not reconcile.', 'Check printed costs.', {
+      code: 'invoice_cost_reconciliation_mismatch', fields: ['total'], repairable: true
+    });
+  context.buildInvoiceRepairSupplyContext_ = () => ({ state: 'unavailable', previousInvoices: [] });
+  context.logCatalogEvent_ = () => {};
+  const result = context.processIntakeFile_(file, {}, 'policy');
+  assert.equal(calls, 2);
+  assert.equal(result.status, 'ERROR');
+  assert.equal(result.extractionValidated, false);
+  assert.equal(result.extracted.identifier, 'INV-PRIOR');
+  assert.match(result.recommendedAction, /Costs do not reconcile/);
+}
+testDeadlineInsideRepairRequestPreservesPriorSnapshot();
+
 function testExtractionRepairLoopPreservesNormalizationSnapshot() {
   const context = loadCataloger();
   const repairContexts = [];
@@ -10798,6 +10928,132 @@ function testReviewOutcomeAcrossImportAndRecoveryLifecycle() {
   assert.match(recoveredReport,/not imported/);
 }
 testReviewOutcomeAcrossImportAndRecoveryLifecycle();
+
+function testSignedAdjustmentsBeforeSpreadsheetWrites() {
+  const f = createReviewImportLifecycleFixture();
+  const { context: c, layout, formulas, values, sheet, file, root } = f;
+  const consumption = f.indexFor('consumptionCost');
+  const total = f.indexFor('total');
+  const addHeader = header => {
+    layout.headers.push(header);
+    layout.lookup[c.normalizeHeader_(header)] = layout.headers.length;
+    values.push(''); formulas.push(''); f.formats.push('General');
+    return layout.headers.length - 1;
+  };
+  const discount = addHeader('Discount adjustment');
+  const equipment = addHeader('Equipment adjustment');
+  const letter = index => {
+    let result = '';
+    for (let n = index + 1; n; n = Math.floor((n - 1) / 26)) {
+      result = String.fromCharCode(65 + (n - 1) % 26) + result;
+    }
+    return result;
+  };
+  formulas[total] = '=' + [consumption, discount, equipment].map(i => letter(i) + '2').join('+');
+  const invoice = { ...validInvoice(), cost_consumption: 23, cost_non_consumption: 0,
+    vat: 0, total: 23, sheet_values: [
+      { header: 'Discount adjustment', value: -5 },
+      { header: 'Equipment adjustment', value: -2 }
+    ] };
+  c.extractUtilityData_ = () => ({ ...invoice });
+  const result = c.processIntakeFile_(file, root, 'policy', Date.now() + 120000);
+  assert.equal(result.status, 'ERROR', JSON.stringify(result));
+  assert.match(result.problem, /formula total verification failed/i);
+  assert.equal(result.verificationDiscrepancies[0].expected, 23);
+  assert.equal(result.verificationDiscrepancies[0].actual, 16);
+  assert.equal(result.rollbackCompleted, true);
+  assert.equal(f.isInserted(), false);
+  assert.equal(f.parentId(), 'root');
+  assert.equal(f.name(), 'invoice.pdf');
+
+  // An independently established gross amount with signed adjustments balances.
+  formulas[total] = '=' + [consumption, discount, equipment].map(i => letter(i) + '2').join('+');
+  const projected = { [c.normalizeHeader_(layout.headers[consumption])]: 30,
+    'discount adjustment': -5, 'equipment adjustment': -2 };
+  assert.doesNotThrow(() => c.verifyProjectedInvoiceTotal_(sheet, 2, layout, projected, 23));
+  projected[c.normalizeHeader_(layout.headers[consumption])] = 23;
+  assert.throws(() => c.verifyProjectedInvoiceTotal_(sheet, 2, layout, projected, 23),
+    error => error.verificationDiscrepancies[0].actual === 16);
+  formulas[total] = '=SUM(A1:A2)';
+  assert.doesNotThrow(() => c.verifyProjectedInvoiceTotal_(sheet, 2, layout, projected, 23));
+}
+testSignedAdjustmentsBeforeSpreadsheetWrites();
+
+function testSignedContractThroughIntakeProcessing() {
+  const f = createReviewImportLifecycleFixture();
+  const { context: c, layout, formulas, values, sheet } = f;
+  const column = header => {
+    let index = layout.headers.findIndex(h => c.normalizeHeader_(h) === c.normalizeHeader_(header));
+    if (index >= 0) { return index; }
+    layout.headers.push(header);
+    layout.lookup[c.normalizeHeader_(header)] = layout.headers.length;
+    values.push(''); formulas.push(''); f.formats.push('General');
+    return layout.headers.length - 1;
+  };
+  const base = f.indexFor('consumptionCost');
+  const subtotal = f.indexFor('nonConsumptionCosts');
+  const vat = f.indexFor('vat');
+  const total = f.indexFor('total');
+  const collection = column('Collection charges');
+  const discount = column('Discounts');
+  const equipment = column('Wi-Fi extender');
+  const ref = index => {
+    let result = '';
+    for (let n = index + 1; n; n = Math.floor((n - 1) / 26)) {
+      result = String.fromCharCode(65 + (n - 1) % 26) + result;
+    }
+    return result + '2';
+  };
+  formulas[subtotal] = '=' + [collection, discount, equipment].map(ref).join('+');
+  formulas[total] = '=' + [base, subtotal, vat].map(ref).join('+');
+  const getRange = sheet.getRange;
+  sheet.getRange = (...args) => {
+    const range = getRange(...args);
+    if (args[3] !== undefined) { return range; }
+    const index = args[1] - 1;
+    if (index === subtotal) {
+      return { ...range, getValue: () => [collection, discount, equipment]
+        .reduce((sum, i) => sum + Number(values[i] || 0), 0) };
+    }
+    if (index === total) {
+      return { ...range, getValue: () => Number(values[base] || 0) + Number(values[vat] || 0) +
+        [collection, discount, equipment].reduce((sum, i) => sum + Number(values[i] || 0), 0) };
+    }
+    return range;
+  };
+  const fence = String.fromCharCode(96).repeat(3);
+  const contract = c.parseInvoiceContract_(fence + 'invoice-contract\n' + JSON.stringify({
+    version: 1, supplies: ['Water'],
+    components: ['base', 'discount', 'equipment', 'net'].map(id => ({ id, reference_only: id === 'net' })),
+    checks: [
+      { total: 'net', parts: ['base', 'discount', 'equipment'] },
+      { total: 'field:total', parts: ['header:' + layout.headers[base],
+        'header:Discounts', 'header:Wi-Fi extender', 'field:vat'] }
+    ],
+    allocations: ['base', 'discount', 'equipment'].map((id, i) => ({
+      target: 'header:' + [layout.headers[base], 'Discounts', 'Wi-Fi extender'][i],
+      parts: [id], group: 'sheet', ...(i === 0 ? { replace_from: ['net'] } : {})
+    }))
+  }) + '\n' + fence);
+  c.extractUtilityData_ = () => {
+    const invoice = { ...validInvoice(), cost_consumption: 23, cost_non_consumption: 0, vat: 0, total: 23,
+      source_components: Object.entries({ base: 30, discount: -5, equipment: -2, net: 23 })
+        .map(([id, amount]) => ({ id, amount, source_evidence: 'printed' })),
+      sheet_values: [{ header: 'Collection charges', value: 0 }] };
+    Object.defineProperty(invoice, 'configured_writable_headers', { value: layout.headers });
+    Object.defineProperty(invoice, 'invoice_contract_', { value: contract });
+    assert.equal(c.evaluateInvoiceContract_(invoice, true).valid, true);
+    return invoice;
+  };
+  const result = c.processIntakeFile_(f.file, f.root, 'policy', Date.now() + 120000);
+  assert.equal(result.status, 'IMPORTED', JSON.stringify(result));
+  assert.equal(values[base], 30);
+  assert.equal(values[discount], -5);
+  assert.equal(values[equipment], -2);
+  assert.equal(sheet.getRange(2, total + 1).getValue(), 23);
+  assert.equal(f.parentId(), 'archive');
+}
+testSignedContractThroughIntakeProcessing();
 
 function testPrintedCadenceContradictionsReachValidationAndSheet() {
   for(const evidence of ['period','history','configured']) {

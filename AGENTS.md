@@ -183,6 +183,8 @@
   Explicit owner-authorized adoption must also preserve chart identity and source
   cell formats. Verify API readback, runtime wiring, and rendered output as
   separate evidence; include cross-year ranges and custom presentation.
+  Check representative formulas in the destination locale for errors, and render
+  affected charts after writing or hiding source ranges.
   Preserve ambiguous historical aggregates without inventing per-period values,
   and keep derived refresh pending while source journals remain unresolved.
   Test compressed journal limits and recovery with representative chart payloads.
@@ -267,6 +269,10 @@
   migration for approval; resolve shared-formula followers in XLSX exports and
   replay the complete proposed mutation on an isolated workbook. Compare
   effective results and formats, and seek fresh approval for expanded scope.
+  For scalar-to-range changes, trace every consumer and fallback; validate
+  write/readback and actual formulas with cross-year periods and service years
+  differing from invoice years, and reject missing endpoints before mutation.
+  Never infer monthly allocation from range labels.
 - When first-invoice identity bootstrap is supported, require a verified
   metadata row, literal formula-free controls, and a pristine no-data boundary
   before any write; legacy header-row-1 or partial/formula-backed sheets must
@@ -279,6 +285,14 @@
   failure, persist a redacted retry marker and ensure every scheduled recovery
   path consumes it without reprocessing PDFs. Retain the marker on failure and
   clear it only after a successful normal or scheduled refresh.
+- Include extensibility and configuration boundaries in the finite acceptance
+  matrix before implementation. Test supplier renaming, future model discovery
+  and reasoning, and unknown-supplier profile creation separately from template
+  installation; a passing example alone does not prove architectural conformance.
+- Require the affected real-document acceptance result alongside extraction
+  fixtures. When it fails, retain a private diagnostic with attempt count, model,
+  issue code, relevant components and validator arithmetic; keep the repair open
+  and document values out of Cloud logs. Repeat full gates after relevant changes.
 - For validator-guided model repair, default failures to non-repairable and
   require an explicit document-correctable classification with structured
   stage, code, and affected fields before retrying. Use one absolute deadline

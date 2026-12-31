@@ -47,6 +47,14 @@ leaves within a group are rejected. `replace_from` explicitly names printed
 parent components that may be replaced by the declared child allocation.
 Any other supplied conflicting value remains blocking.
 
+When a sheet displays a gross cost and separate signed adjustments, allocate
+the printed components to their respective writable headers. Include each
+allocated cost header in a check whose total is `field:total`. The runtime
+then retains the displayed gross amount while independently validating the
+canonical net amounts and the sum of the checked sheet columns. The sheet
+formula remains user owned. Unsupported formulas still require readback
+verification after writing.
+
 A component marked `reference_only: true` can check a recap but cannot be
 allocated. Optional component absence requires both `absence_value` and a
 nonempty list of complete literal `absence_statements`. The extraction must

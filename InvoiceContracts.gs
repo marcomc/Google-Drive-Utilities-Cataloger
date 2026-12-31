@@ -323,6 +323,22 @@ function validateSourceComponentsShape_(extracted) {
     })) { throw new Error('Gemini source_components are malformed or duplicated.'); }
 }
 
+// A displayed cost column may contain a gross component when separate signed
+// adjustments complete the total. Only an explicit allocation and a checked
+// sheet total can authorize that representation.
+function isContractReconciledCostHeader_(extracted, header) {
+  const contract = getInvoiceContract_(extracted);
+  if (!contract) { return false; }
+  const matches = function (ref) {
+    return typeof ref === 'string' && ref.indexOf('header:') === 0 &&
+      normalizeHeader_(ref.slice(7)) === normalizeHeader_(header);
+  };
+  return contract.allocations.some(function (allocation) { return matches(allocation.target); }) &&
+    contract.checks.some(function (check) {
+      return check.total === 'field:total' && check.parts.some(matches);
+    });
+}
+
 function invoiceContractFailure_(fields) {
   return invalidExtraction_('Invoice source evidence does not satisfy its approved cost contract.',
     'Re-read the printed source components and their parent subtotals using the matching approved profile. ' +
@@ -428,6 +444,8 @@ function evaluateInvoiceContract_(extracted, applyMapping) {
       }, []);
       const field = readConfiguredReconciliationField_(candidate, aliases);
       const name = copies[role];
+      if (!field.duplicate && field.present &&
+        isContractReconciledCostHeader_(candidate, field.header)) { continue; }
       if (field.duplicate || field.present && (field.value === null ||
         Math.abs(field.value - candidate[name]) > CONFIG.MONEY_TOLERANCE &&
         (typeof extracted[name] !== 'number' || !Number.isFinite(extracted[name]) ||
