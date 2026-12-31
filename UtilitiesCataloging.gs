@@ -175,11 +175,14 @@ function processSingleIntakeFile(fileId) {
   if (arguments.length !== 1) {
     throw new Error('Only a PDF file ID is accepted; extraction must be automatic.');
   }
+  return processSingleIntakeFileWithDeadline_(fileId, deadlineAt);
+}
+
+function processSingleIntakeFileWithDeadline_(fileId, deadlineAt) {
   assertCatalogConfiguration_();
   return withCatalogProcessingLock_('manual', function () {
-    return processSingleIntakeFileWithinLock_(
-      fileId, deadlineAt
-    );
+    if (catalogerNoPaidFallback_) { assertGeminiPdfRequestBudget_(deadlineAt); }
+    return processSingleIntakeFileWithinLock_(fileId, deadlineAt);
   });
 }
 
@@ -249,19 +252,20 @@ function processSingleIntakeFileWithinLock_(fileId, deadlineAt) {
  * The restriction applies only to this execution and never changes settings.
  */
 function processSingleIntakeFileWithoutPaidFallback(fileId) {
+  const deadlineAt = Date.now() + CONFIG.MAX_RUNTIME_MS;
   if (arguments.length !== 1 || typeof fileId !== 'string' || !fileId.trim()) {
     throw new Error('Exactly one PDF file ID is required.');
   }
   if (getGeminiBackend_() !== 'gemini_api') {
     throw new Error('The single-file no-paid-fallback run requires the Gemini Developer API.');
   }
-  const verifiedKey = assertGeminiProjectHasNoBilling_();
+  const verifiedKey = assertGeminiProjectHasNoBilling_(deadlineAt);
   const previous = catalogerNoPaidFallback_;
   const previousKey = catalogerVerifiedGeminiKey_;
   catalogerNoPaidFallback_ = true;
   catalogerVerifiedGeminiKey_ = verifiedKey;
   try {
-    return processSingleIntakeFile(fileId);
+    return processSingleIntakeFileWithDeadline_(fileId, deadlineAt);
   } finally {
     catalogerNoPaidFallback_ = previous;
     catalogerVerifiedGeminiKey_ = previousKey;
@@ -272,13 +276,14 @@ function processSingleIntakeFileWithoutPaidFallback(fileId) {
  * Verify the configured Developer API key belongs to a project without an
  * enabled billing account. Never log the key, request URL or provider body.
  */
-function assertGeminiProjectHasNoBilling_() {
+function assertGeminiProjectHasNoBilling_(deadlineAt) {
   const key = getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_API_KEY);
   if (!key) { throw new Error('The Gemini API key is not configured.'); }
   try {
     const token = ScriptApp.getOAuthToken();
     const options = { method: 'get', headers: { Authorization: 'Bearer ' + token },
       muteHttpExceptions: true, followRedirects: false };
+    assertGeminiPdfRequestBudget_(deadlineAt);
     const lookup = UrlFetchApp.fetch(
       'https://apikeys.googleapis.com/v2/keys:lookupKey?keyString=' + encodeURIComponent(key),
       options
@@ -288,6 +293,7 @@ function assertGeminiProjectHasNoBilling_() {
     const match = /^projects\/(\d+)\/locations\/global$/.exec(identity.parent || '');
     if (!match || typeof identity.name !== 'string' ||
       identity.name.indexOf(identity.parent + '/keys/') !== 0) { throw new Error('identity'); }
+    assertGeminiPdfRequestBudget_(deadlineAt);
     const project = UrlFetchApp.fetch(
       'https://cloudresourcemanager.googleapis.com/v3/projects/' + match[1], options
     );
@@ -297,6 +303,7 @@ function assertGeminiProjectHasNoBilling_() {
       typeof projectInfo.projectId !== 'string' || !projectInfo.projectId) {
       throw new Error('project identity');
     }
+    assertGeminiPdfRequestBudget_(deadlineAt);
     const billing = UrlFetchApp.fetch(
       'https://cloudbilling.googleapis.com/v1/projects/' + match[1] + '/billingInfo',
       options
@@ -310,6 +317,7 @@ function assertGeminiProjectHasNoBilling_() {
     }
     if (info.billingEnabled !== false || info.billingAccountName) { throw new Error('billing enabled'); }
   } catch (error) {
+    if (error && error.extractionRepairDeferred) { throw error; }
     throw new Error('A billing-disabled Gemini API project could not be verified. No generation was started.');
   }
   return key;
@@ -587,6 +595,7 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
       extracted: extracted,
       extractionValidated: state.extractionValidated,
       failureStage: state.failureStage,
+      noPaidFallback: catalogerNoPaidFallback_ === true,
       updatedAt: Date.now()
     });
     state.mutationJournalStarted = true;
@@ -6788,6 +6797,9 @@ function recoverMutationJournalForFile_(
   }
   try {
     journal = JSON.parse(raw);
+    if (journal && journal.noPaidFallback === true) {
+      state[fileId] = Object.assign({}, state[fileId] || {}, { noPaidFallback: true });
+    }
     hydrateMutationJournalPayload_(properties, fileId, journal);
     if (!journal || typeof journal !== 'object' || Array.isArray(journal)) {
       throw new Error('The mutation journal is not a JSON object.');

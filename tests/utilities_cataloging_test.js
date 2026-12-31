@@ -7658,6 +7658,7 @@ function testMutationJournalCapturesValidatedReportingContextBeforeMutations() {
     getId: () => 'file-id',
     getName: () => 'invoice.pdf',
     getSize: () => 10,
+    getLastUpdated: () => new Date(123),
     getUrl: () => 'https://drive.test/file-id'
   };
   const extraction = validInvoice();
@@ -7681,6 +7682,7 @@ function testMutationJournalCapturesValidatedReportingContextBeforeMutations() {
     assert.equal(journal.extractedChunks, 1);
     assert.deepEqual(JSON.parse(propertyStore.store[`${payloadPrefix}0`]), extraction);
     assert.equal(journal.extractionValidated, true);
+    assert.equal(journal.noPaidFallback, true);
     assert.equal(journal.failureStage, 'preparing-drive-destination');
     throw new Error('destination preparation interrupted');
   };
@@ -7688,17 +7690,22 @@ function testMutationJournalCapturesValidatedReportingContextBeforeMutations() {
   context.classifyCatalogErrorForLog_ = () => 'drive';
   context.logCatalogEvent_ = () => {};
 
+  context.catalogerNoPaidFallback_ = true;
   const interrupted = context.processIntakeFile_(file, {}, 'policy');
+  context.catalogerNoPaidFallback_ = false;
   assert.equal(interrupted.status, 'ERROR');
 
   context.DriveApp = { getFileById: () => file };
   context.isFileInFolder_ = () => true;
   context.rollbackJournalSheetRow_ = () => ({ unmarkedRowMayRemain: false });
-  context.recordIntakeFileOutcome_ = () => {};
   context.queuePendingReports_ = () => {};
   context.saveIntakeFileState_ = () => {};
 
-  const recovered = context.recoverMutationJournalForFile_({}, file.getId());
+  const recoveryState = {};
+  const recovered = context.recoverMutationJournalForFile_({}, file.getId(), undefined, recoveryState);
+  assert.equal(recoveryState['file-id'].noPaidFallback, true);
+  context.hasMutationJournal_ = () => false;
+  assert.equal(context.shouldProcessIntakeFile_(file, recoveryState, 'daily'), false);
   assert.deepEqual(JSON.parse(JSON.stringify(recovered.extracted)), extraction);
   assert.equal(recovered.extractionValidated, true);
   assert.equal(recovered.failureStage, 'preparing-drive-destination');
@@ -11895,8 +11902,9 @@ function testSingleFileNoPaidFallback() {
   lookupStatus = 403;
   assert.throws(() => context.assertGeminiProjectHasNoBilling_(), /could not be verified/);
   lookupStatus = 200;
-  const original = context.processSingleIntakeFile;
-  context.processSingleIntakeFile = id => {
+  const original = context.processSingleIntakeFileWithDeadline_;
+  context.processSingleIntakeFileWithDeadline_ = (id, deadlineAt) => {
+    assert.ok(deadlineAt > Date.now() && deadlineAt <= Date.now() + 280000);
     assert.equal(id, 'synthetic-id');
     assert.equal(context.getEffectiveGeminiBackend_(), 'gemini_api');
     values.GEMINI_API_KEY = 'rotated-synthetic-key';
@@ -11946,7 +11954,7 @@ function testSingleFileNoPaidFallback() {
   values.GEMINI_API_KEY = 'rotated-synthetic-key';
   assert.equal(context.getGeminiExtractionApiKey_(), 'rotated-synthetic-key');
   values.GEMINI_API_KEY = 'synthetic-key';
-  context.processSingleIntakeFile = () => { throw new Error('synthetic failure'); };
+  context.processSingleIntakeFileWithDeadline_ = () => { throw new Error('synthetic failure'); };
   assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id'), /synthetic failure/);
   assert.equal(context.isAutomaticVertexFallbackEnabled_(), true);
   assert.deepEqual(writes, []);
@@ -11954,9 +11962,37 @@ function testSingleFileNoPaidFallback() {
   assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id'), /requires/);
   assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback(''), /file ID/);
   assert.throws(() => context.processSingleIntakeFileWithoutPaidFallback('synthetic-id', {}), /file ID/);
-  context.processSingleIntakeFile = original;
+  context.processSingleIntakeFileWithDeadline_ = original;
 }
 
 testSingleFileNoPaidFallback();
+
+function testRestrictedBillingPreflightUsesOneDeadline() {
+  let now = 100000;
+  let requests = 0;
+  class FakeDate extends Date { static now() { return now; } }
+  const c = loadCataloger({ Date: FakeDate, UrlFetchApp: { fetch: () => {
+    requests += 1;
+    now += 260000;
+    return { getResponseCode: () => 200, getContentText: () => JSON.stringify({
+      parent: 'projects/123/locations/global', name: 'projects/123/locations/global/keys/key'
+    }) };
+  } } });
+  c.getScriptProperty_ = key => ({ GEMINI_API_KEY: 'synthetic-key', GEMINI_BACKEND: 'gemini_api' })[key] || '';
+  c.processSingleIntakeFileWithDeadline_ = () => { throw new Error('must not start processing'); };
+  assert.throws(() => c.processSingleIntakeFileWithoutPaidFallback('synthetic-id'),
+    error => error.extractionRepairDeferred === true);
+  assert.equal(requests, 1, 'No additional preflight calls after the shared budget expires');
+  now = 100000;
+  c.assertGeminiProjectHasNoBilling_ = () => { now += 100000; return 'synthetic-key'; };
+  c.processSingleIntakeFileWithDeadline_ = (id, deadline) => {
+    assert.equal(id, 'synthetic-id');
+    assert.equal(deadline, 380000, 'Preflight time is included in the original deadline');
+  };
+  c.processSingleIntakeFileWithoutPaidFallback('synthetic-id');
+}
+
+testRestrictedBillingPreflightUsesOneDeadline();
+
 
 console.log('Utilities cataloging tests passed.');
