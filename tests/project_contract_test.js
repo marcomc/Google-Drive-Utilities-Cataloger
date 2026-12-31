@@ -145,7 +145,7 @@ function testCommittedJsonAndRuntimeConfig() {
 function testRequiredEntrypointValidationIsTopLevelAndNegativeSafe() {
   const { requiredEntrypoints, missingEntrypoints, sourceSyntaxError } = require(
     '../scripts/lib/apps-script-entrypoints.js');
-  assert.equal(requiredEntrypoints.length, 33);
+  assert.equal(requiredEntrypoints.length, 35);
   assert.ok(requiredEntrypoints.includes('processSingleIntakeFileWithoutPaidFallback'));
   assert.ok(requiredEntrypoints.includes('getGeminiNoPaidFallbackReadiness'));
   const sources = requiredEntrypoints.map((name) => `function ${name}() {}`);

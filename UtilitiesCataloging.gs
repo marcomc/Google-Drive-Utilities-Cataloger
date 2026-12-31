@@ -248,6 +248,217 @@ function processSingleIntakeFileWithinLock_(fileId, deadlineAt) {
 }
 
 /**
+ * Preview or import an owner-reviewed, locally source-verified invoice.
+ * The owner-only API is the trust boundary for the local PDF text verification.
+ */
+function previewSourceVerifiedInvoiceRecovery(fileId, manifestJson) {
+  return runSourceVerifiedInvoiceRecovery_(fileId, manifestJson, true);
+}
+
+function importSourceVerifiedInvoiceRecovery(fileId, manifestJson) {
+  return runSourceVerifiedInvoiceRecovery_(fileId, manifestJson, false);
+}
+
+function runSourceVerifiedInvoiceRecovery_(fileId, manifestJson, preview) {
+  if (typeof fileId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(fileId)) {
+    throw new Error('Exactly one valid PDF file ID is required.');
+  }
+  assertCatalogConfiguration_({ withoutModel: true });
+  return withCatalogProcessingLock_('source-verified-recovery', function () {
+    const root = DriveApp.getFolderById(getRootFolderId_());
+    const file = DriveApp.getFileById(fileId);
+    if (!isDirectIntakePdf_(file, root) || hasMutationJournal_(fileId)) {
+      throw new Error('Recovery requires an intake PDF without an unresolved journal.');
+    }
+    const prepared = prepareSourceVerifiedInvoice_(file, manifestJson,
+      loadTrustedExtractionPolicy_(root), Date.now() + CONFIG.MAX_RUNTIME_MS);
+    const duplicate = findDuplicate_(prepared.extracted, prepared.verification.sha256, fileId);
+    assertSourceNotImportedInConfiguredSheets_(fileId, prepared.extracted.supply_type);
+    if (duplicate.status !== 'none') {
+      throw new Error('A matching or conflicting invoice already exists.');
+    }
+    if (preview) {
+      return { status: 'VERIFIED', supply: prepared.extracted.supply_type,
+        total: prepared.extracted.total, sha256: prepared.verification.sha256 };
+    }
+    const state = loadIntakeFileState_();
+    const prefix = CONFIG.PROPERTY_KEYS.PENDING_REPORT_PREFIX;
+    const snapshotPrefix = CONFIG.PROPERTY_KEYS.PENDING_REPORT_SNAPSHOT_PREFIX;
+    const properties = PropertiesService.getScriptProperties().getProperties();
+    if (Object.keys(properties).some(function (key) {
+      return key.indexOf(prefix) === 0 && key.indexOf(snapshotPrefix) !== 0;
+    })) {
+      throw new Error('Pending catalog reports must be resolved before recovery.');
+    }
+    const previous = catalogerNoPaidFallback_;
+    catalogerNoPaidFallback_ = true;
+    try {
+      markIntakeFileProcessing_(state, file);
+      saveIntakeFileState_(state);
+      const result = processIntakeFile_(file, root, '', Date.now() + CONFIG.MAX_RUNTIME_MS,
+        null, prepared);
+      result.sourceVerification = prepared.verification;
+      result.actions += ' Source-verified recovery (PDF SHA-256 checked).';
+      try {
+        addOperatorLinksToResult_(result, root);
+      } catch (error) {
+        logCatalogEvent_('catalog-operator-links-failed', { reason: 'link-unavailable' });
+      }
+      persistCatalogResult_(state, file, root, result);
+      logCatalogResult_(file, result);
+      finalizeCatalogResults_(state, [result]);
+      return result;
+    } finally {
+      catalogerNoPaidFallback_ = previous;
+    }
+  });
+}
+
+// Read source links in every configured supply sheet before admitting a recovery.
+function assertSourceNotImportedInConfiguredSheets_(fileId, supply) {
+  const config = getAutomationConfig_();
+  if (!config.sheet_by_supply[supply]) { throw new Error('The target sheet is not configured.'); }
+  const book = SpreadsheetApp.openById(getSpreadsheetId_());
+  const names = Array.from(new Set(Object.keys(config.sheet_by_supply).map(function (key) {
+    return config.sheet_by_supply[key];
+  })));
+  names.forEach(function (name) {
+    const sheet = book.getSheetByName(name);
+    if (!sheet) { throw new Error('A configured source sheet is unavailable.'); }
+    const layout = getSheetLayout_(sheet);
+    const column = findHeaderIndex_(layout.lookup, getHeaderAliases_('sourceFile'));
+    if (!column) { throw new Error('A configured source column is unavailable.'); }
+    const count = Math.max(0, sheet.getLastRow() - layout.headerRow);
+    if (!count) { return; }
+    const range = sheet.getRange(layout.headerRow + 1, column, count, 1);
+    const formulas = range.getFormulas();
+    const values = range.getDisplayValues();
+    const rich = range.getRichTextValues();
+    for (let i = 0; i < count; i += 1) {
+      const cell = rich[i][0];
+      const links = cell && typeof cell.getRuns === 'function' ?
+        cell.getRuns().map(function (run) { return run.getLinkUrl() || ''; }) :
+        [cell && cell.getLinkUrl ? cell.getLinkUrl() || '' : ''];
+      if ([formulas[i][0], values[i][0]].concat(links).some(function (value) {
+        return String(value || '').indexOf(fileId) >= 0;
+      })) {
+        throw new Error('A configured sheet already contains this source file.');
+      }
+    }
+  });
+}
+
+function prepareSourceVerifiedInvoice_(file, manifestJson, policy, deadlineAt) {
+  if (typeof manifestJson !== 'string' || manifestJson.length > 100000) {
+    throw new Error('A bounded source verification manifest is required.');
+  }
+  const manifest = JSON.parse(manifestJson);
+  if (!manifest || manifest.version !== 1 || manifest.method !== 'local-pdf-text-v1' ||
+    manifest.reviewed !== true || !/^[a-f0-9]{64}$/.test(manifest.sha256 || '') ||
+    sha256ForFile_(file) !== manifest.sha256 || !manifest.extraction ||
+    !manifest.evidence || typeof manifest.evidence !== 'object') {
+    throw new Error('The source verification manifest does not match the PDF.');
+  }
+  const raw = manifest.extraction;
+  const schema = buildExtractionResponseSchema_();
+  if (Object.keys(raw).some(function (key) {
+    return !Object.prototype.hasOwnProperty.call(schema.properties, key);
+  }) ||
+    raw.document_type !== 'Invoice' || raw.problems.length || raw.problem_details.length) {
+    throw new Error('Only a complete reviewed invoice without unresolved problems is supported.');
+  }
+  validateRawExtractionShape_(raw);
+  const profileFields = manifest.profile_fields || {};
+  if (typeof profileFields !== 'object' || Array.isArray(profileFields) ||
+    Object.keys(profileFields).some(function (key) {
+      return key !== 'vat' || profileFields[key] !== 'tax_inclusive' || raw.vat !== 0;
+    })) {
+    throw new Error('Unsupported profile-derived source field.');
+  }
+  if (!profileFields.vat && (typeof manifest.evidence.vat !== 'string' ||
+    !/\b(?:iva|vat|tax)\b/i.test(manifest.evidence.vat))) {
+    throw new Error('Printed VAT requires a tax-labelled source quote.');
+  }
+  const requiredEvidence = ['document_type', 'supplier', 'supply_type', 'address_evidence',
+    'account_holder', 'service_street', 'service_civic_number', 'service_city',
+    'service_postal_code', 'issue_date', 'identifier', 'contract_number', 'customer_code',
+    'contract_object', 'frequency', 'frequency_source_evidence', 'billing_cycle_kind',
+    'period_start', 'period_end', 'consumption_description', 'cost_consumption',
+    'cost_non_consumption', 'vat', 'total', 'electricity_consumption_quantity',
+    'electricity_selling_unit_rate'].filter(function (key) {
+    return raw[key] !== null && raw[key] !== undefined && raw[key] !== '';
+  });
+  if (!Array.isArray(raw.source_components) || !raw.source_components.length ||
+    raw.source_components.some(function (item) { return item.source_evidence !== 'printed'; })) {
+    throw new Error('Printed approved-contract components are required.');
+  }
+  (raw.source_components || []).forEach(function (item) {
+    requiredEvidence.push('source_components:' + item.id);
+  });
+  raw.sheet_values.forEach(function (item) { requiredEvidence.push('sheet_values:' + item.header); });
+  if (requiredEvidence.some(function (key) {
+    const quote = manifest.evidence[key];
+    return typeof quote !== 'string' || !quote.trim() || quote.length > 2000;
+  })) {
+    throw new Error('Every transcribed value requires reviewed source evidence.');
+  }
+  raw.original_file_id = file.getId();
+  raw.original_file_name = file.getName();
+  const headers = getSheetHeadersBySupply_();
+  const extracted = normalizeExtraction_(raw, headers, policy);
+  const contract = getInvoiceContract_(extracted);
+  if (!contract) {
+    throw new Error('A matching approved invoice contract is required.');
+  }
+  if (profileFields.vat && (contract.tax_inclusive !== true ||
+    !/\b(?:iva\s+inclus[ao]|vat\s+included|tax\s+included|inclusive\s+of\s+(?:vat|tax))\b/i
+      .test(manifest.evidence.vat || ''))) {
+    throw new Error('The approved profile does not authorize tax-inclusive amounts.');
+  }
+  const absences = manifest.profile_absences || [];
+  if (!Array.isArray(absences) || absences.length > 20) {
+    throw new Error('Invalid reviewed profile absences.');
+  }
+  const seenAbsences = Object.create(null);
+  absences.forEach(function (absence) {
+    const rule = contract.defaults.find(function (item) { return item.header === absence.header; });
+    const labels = rule ? [rule.header].concat(rule.aliases || []).map(normalizeHeader_) : [];
+    if (!rule || rule.value !== 0 || !Array.isArray(absence.labels) ||
+      absence.labels.length !== labels.length || new Set(absence.labels.map(normalizeHeader_)).size !== labels.length ||
+      absence.labels.some(function (label) { return labels.indexOf(normalizeHeader_(label)) < 0; }) ||
+      seenAbsences[rule.header] || extracted.sheet_values.some(function (entry) {
+        return labels.indexOf(normalizeHeader_(entry.header)) >= 0;
+      })) {
+      throw new Error('The approved profile does not authorize this absence.');
+    }
+    seenAbsences[rule.header] = true;
+    extracted.problems.push('Header ' + rule.header +
+      ' not printed in the document applied zero by default as explicit absence');
+  });
+  Object.defineProperty(extracted, 'configured_writable_headers', {
+    value: (headers[extracted.supply_type] || []).slice(), enumerable: false
+  });
+  Object.defineProperty(extracted, 'configured_secondary_headers', {
+    value: getConfiguredSecondaryInvoiceHeaders_(headers[extracted.supply_type] || [], extracted),
+    enumerable: false
+  });
+  inferInvoiceFrequency_(extracted, deadlineAt, {});
+  applyApprovedProfileFieldDefaults_(extracted, headers[extracted.supply_type] || []);
+  extracted.sheet_values = normalizeSheetValues_(extracted.sheet_values);
+  const contractValidation = evaluateInvoiceContract_(extracted, true);
+  if (!contractValidation.valid) { throw new Error('Approved invoice contract failed.'); }
+  const validation = validateExtractedUtilityDataForImport_(extracted);
+  if (!validation.valid || (extracted.review_issues || []).length ||
+    extracted.address_type !== 'import') {
+    throw new Error('Source-verified invoice failed normal validation: ' +
+      (validation.stage || 'review-required'));
+  }
+  return { extracted: extracted, validation: validation, verification: {
+    method: manifest.method, sha256: manifest.sha256
+  } };
+}
+
+/**
  * Process one intake PDF without using the paid Vertex fallback.
  * The restriction applies only to this execution and never changes settings.
  */
@@ -566,7 +777,7 @@ function processEligibleIntakeFiles_(files, rootFolder, triggerSource, deadlineA
 }
 
 function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
-  retryContext) {
+  retryContext, sourceVerified) {
   const processingDeadlineAt = Number(deadlineAt) ||
     Date.now() + CONFIG.MAX_RUNTIME_MS;
   const originalName = file.getName();
@@ -583,6 +794,7 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
     createdFolderPath: '',
     extracted: null,
     extractionValidated: false,
+    sourceVerified: Boolean(sourceVerified),
     failureStage: 'extracting-document-data',
     verificationDiscrepancies: [],
     rollbackErrors: []
@@ -596,7 +808,10 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
     }
 
     const binaryHash = sha256ForFile_(file);
-    const extractionResult = extractUtilityDataWithRepair_(
+    if (sourceVerified && binaryHash !== sourceVerified.verification.sha256) {
+      throw new Error('The verified PDF changed before import.');
+    }
+    const extractionResult = sourceVerified || extractUtilityDataWithRepair_(
       file, driveAgentsPolicy, processingDeadlineAt, retryContext);
     const extracted = extractionResult.extracted;
     state.extracted = extracted;
@@ -629,6 +844,7 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
       extractionValidated: state.extractionValidated,
       failureStage: state.failureStage,
       noPaidFallback: catalogerNoPaidFallback_ === true,
+      sourceVerification: sourceVerified ? sourceVerified.verification : null,
       updatedAt: Date.now()
     });
     state.mutationJournalStarted = true;
@@ -688,6 +904,15 @@ function processIntakeFile_(file, rootFolder, driveAgentsPolicy, deadlineAt,
       state.dashboardWarning = sheetImport.dashboardWarning || '';
       state.serviceIdentityBootstrap =
         sheetImport.serviceIdentityBootstrap || null;
+      if (sourceVerified) {
+        const layout = getSheetLayout_(state.sheet);
+        const column = findHeaderIndex_(layout.lookup, getHeaderAliases_('sourceFile'));
+        if (!column) { throw new Error('The source provenance column is unavailable.'); }
+        const cell = state.sheet.getRange(state.sheetRow, column);
+        const note = 'Source-verified recovery | SHA-256: ' + sourceVerified.verification.sha256;
+        cell.setNote(note);
+        if (cell.getNote() !== note) { throw new Error('Source provenance readback failed.'); }
+      }
     }
 
     advanceMutationFailureStage_(file.getId(), state,
@@ -4779,6 +5004,9 @@ function importUtilityInvoiceToSheet_(file, extracted, state) {
     }
   }
   const existingRow = findSpreadsheetRowBySourceFile_(sheet, layout, file.getId());
+  if (existingRow && state && state.sourceVerified) {
+    throw new Error('Source-verified recovery cannot replace an existing row.');
+  }
   if (existingRow) {
     const previousRowPayload = captureImportedRowPayload_(sheet, existingRow,
       layout);
@@ -6587,6 +6815,7 @@ function recordIntakeFileOutcome_(state, file, result) {
     attemptDate: intakeStateDate_(),
     updatedAt: Date.now()
   };
+  if (result.sourceVerification) { outcome.sourceVerification = result.sourceVerification; }
   if (isGeminiOverloadDeferredResult_(result)) {
     outcome.deferredReason = result.deferredReason;
     outcome.overloadFailureCount = result.overloadFailureCount;

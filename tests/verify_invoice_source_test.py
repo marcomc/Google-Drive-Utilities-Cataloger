@@ -1,0 +1,88 @@
+import importlib.util
+import pathlib
+import unittest
+from unittest.mock import patch, Mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("verify", ROOT / "scripts/verify_invoice_source.py")
+verify = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verify)
+
+
+class SourceVerificationTest(unittest.TestCase):
+    def draft(self, supplier="Example"):
+        extraction = {
+            "document_type": "Invoice", "supplier": supplier, "supply_type": "Water",
+            "issue_date": "2026-12-31", "vat": 0, "total": 21.00,
+            "source_components": [
+                {"id": "base", "amount": 30.00, "source_evidence": "printed"},
+                {"id": "discount", "amount": -5, "source_evidence": "printed"},
+                {"id": "first", "amount": -2.00, "source_evidence": "printed"},
+                {"id": "second", "amount": -2.00, "source_evidence": "printed"}],
+            "sheet_values": [], "problems": [], "problem_details": []}
+        evidence = {"document_type": "Invoice", "supplier": supplier,
+                    "supply_type": "Water", "issue_date": "31/12/2026",
+                    "vat": "IVA inclusa", "total": "Total 21.00",
+                    "source_components:base": "Base 30.00",
+                    "source_components:discount": "Discount -5.00",
+                    "source_components:first": "Device -2.00",
+                    "source_components:second": "Device -2.00"}
+        return {"reviewed": True, "extraction": extraction, "evidence": evidence,
+                "profile_fields": {"vat": "tax_inclusive"}}
+
+    def text(self, supplier="Example"):
+        return (f"Invoice {supplier} Water 31/12/2026 IVA inclusa Total 21.00 "
+                "Base 30.00 Discount -5.00 Device -2.00 Device -2.00")
+
+    def test_signed_and_supplier_independent(self):
+        for supplier in ("Example", "Another supplier"):
+            result = verify.verify_draft(self.draft(supplier), self.text(supplier), b"pdf")
+            self.assertEqual(len(result["sha256"]), 64)
+            self.assertEqual(result["extraction"]["source_components"][1]["amount"], -5)
+
+    def test_rejects_missing_reused_or_wrong_sign_evidence(self):
+        for text in (self.text().replace("Device -2.00", "Device -2.00", 1)
+                     .rsplit(" Device", 1)[0], self.text().replace("-5.00", "4.00")):
+            with self.assertRaises(ValueError):
+                verify.verify_draft(self.draft(), text, b"pdf")
+        draft = self.draft()
+        draft["reviewed"] = False
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text(), b"pdf")
+        draft = self.draft()
+        draft["evidence"]["vat"] = "Water"
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text(), b"pdf")
+
+    def test_rejects_unlabelled_vat_and_present_default(self):
+        draft = self.draft()
+        draft["profile_fields"] = {}
+        draft["evidence"]["vat"] = "Total 21.00"
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text(), b"pdf")
+        draft = self.draft()
+        draft["profile_absences"] = [{"header": "Fee", "labels": ["Fee"]}]
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text() + " Fee 0", b"pdf")
+
+    def test_pdf_text_uses_exact_hashed_bytes(self):
+        with patch.object(verify.subprocess, "run", return_value=Mock(stdout=b"source")) as run:
+            self.assertEqual(verify.extract_pdf_text(b"immutable-pdf"), "source")
+            self.assertEqual(run.call_args.args[0][-2:], ["-", "-"])
+            self.assertEqual(run.call_args.kwargs["input"], b"immutable-pdf")
+
+    def test_rejects_reused_overlapping_component_quotes(self):
+        draft = self.draft()
+        draft["evidence"]["source_components:first"] = "Device -2.00"
+        draft["evidence"]["source_components:second"] = "-2.00"
+        with self.assertRaises(ValueError):
+            verify.verify_draft(draft, self.text().rsplit(" Device", 1)[0], b"pdf")
+
+    def test_rejects_ambiguous_numbers_and_dates(self):
+        self.assertFalse(verify.date_matches("2026-12-31", "01/12/2026"))
+        self.assertNotIn(5.0, verify.numeric_tokens("Discount -5.00"))
+        self.assertEqual(verify.numeric_tokens("1.234,56"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

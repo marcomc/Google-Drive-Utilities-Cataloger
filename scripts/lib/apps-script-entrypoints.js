@@ -10,6 +10,8 @@ const requiredEntrypoints = Object.freeze([
   "processSingleIntakeFileByName",
   "processSingleIntakeFileWithoutPaidFallback",
   "getGeminiNoPaidFallbackReadiness",
+  "previewSourceVerifiedInvoiceRecovery",
+  "importSourceVerifiedInvoiceRecovery",
   "previewUtilityInvoiceExtraction",
   "getSetupStatus",
   "getApplicationVersion",

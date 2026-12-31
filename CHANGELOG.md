@@ -9,6 +9,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.10.8] - 2026-12-31
+
+### Added
+
+- Add owner-controlled source-verified invoice recovery without model calls,
+  using approved contracts, normal reconciliation and journaled imports.
+
 ## [0.10.7] - 2026-12-31
 
 ### Added
