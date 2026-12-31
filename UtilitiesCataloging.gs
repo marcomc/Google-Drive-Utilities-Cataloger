@@ -273,12 +273,34 @@ function processSingleIntakeFileWithoutPaidFallback(fileId) {
 }
 
 /**
+ * Read-only readiness check. Return only bounded stage and HTTP status data.
+ */
+function getGeminiNoPaidFallbackReadiness() {
+  try {
+    if (getGeminiBackend_() !== 'gemini_api') {
+      return { ready: false, stage: 'backend', httpStatus: null };
+    }
+  } catch (error) {
+    return { ready: false, stage: 'backend', httpStatus: null };
+  }
+  try {
+    assertGeminiProjectHasNoBilling_(Date.now() + CONFIG.MAX_RUNTIME_MS);
+    return { ready: true };
+  } catch (error) {
+    return { ready: false, stage: error.readinessStage || 'unavailable',
+      httpStatus: error.readinessHttpStatus || null };
+  }
+}
+
+/**
  * Verify the configured Developer API key belongs to a project without an
  * enabled billing account. Never log the key, request URL or provider body.
  */
 function assertGeminiProjectHasNoBilling_(deadlineAt) {
   const key = getScriptProperty_(CONFIG.PROPERTY_KEYS.GEMINI_API_KEY);
   if (!key) { throw new Error('The Gemini API key is not configured.'); }
+  let stage = 'key_lookup';
+  let httpStatus = null;
   try {
     const token = ScriptApp.getOAuthToken();
     const options = { method: 'get', headers: { Authorization: 'Bearer ' + token },
@@ -288,37 +310,48 @@ function assertGeminiProjectHasNoBilling_(deadlineAt) {
       'https://apikeys.googleapis.com/v2/keys:lookupKey?keyString=' + encodeURIComponent(key),
       options
     );
-    if (lookup.getResponseCode() !== 200) { throw new Error('lookup'); }
+    httpStatus = lookup.getResponseCode();
+    if (httpStatus !== 200) { throw new Error('lookup'); }
     const identity = JSON.parse(lookup.getContentText());
     const match = /^projects\/(\d+)\/locations\/global$/.exec(identity.parent || '');
     if (!match || typeof identity.name !== 'string' ||
       identity.name.indexOf(identity.parent + '/keys/') !== 0) { throw new Error('identity'); }
+    stage = 'project_identity';
+    httpStatus = null;
     assertGeminiPdfRequestBudget_(deadlineAt);
     const project = UrlFetchApp.fetch(
       'https://cloudresourcemanager.googleapis.com/v3/projects/' + match[1], options
     );
-    if (project.getResponseCode() !== 200) { throw new Error('project'); }
+    httpStatus = project.getResponseCode();
+    if (httpStatus !== 200) { throw new Error('project'); }
     const projectInfo = JSON.parse(project.getContentText());
     if (projectInfo.name !== 'projects/' + match[1] ||
       typeof projectInfo.projectId !== 'string' || !projectInfo.projectId) {
       throw new Error('project identity');
     }
+    stage = 'billing';
+    httpStatus = null;
     assertGeminiPdfRequestBudget_(deadlineAt);
     const billing = UrlFetchApp.fetch(
       'https://cloudbilling.googleapis.com/v1/projects/' + match[1] + '/billingInfo',
       options
     );
-    if (billing.getResponseCode() !== 200) { throw new Error('billing'); }
+    httpStatus = billing.getResponseCode();
+    if (httpStatus !== 200) { throw new Error('billing'); }
     const info = JSON.parse(billing.getContentText());
     if (info.projectId !== projectInfo.projectId ||
       info.name !== 'projects/' + projectInfo.projectId + '/billingInfo' &&
       info.name !== 'projects/' + match[1] + '/billingInfo') {
       throw new Error('billing identity');
     }
+    stage = 'billing_state';
     if (info.billingEnabled !== false || info.billingAccountName) { throw new Error('billing enabled'); }
   } catch (error) {
     if (error && error.extractionRepairDeferred) { throw error; }
-    throw new Error('A billing-disabled Gemini API project could not be verified. No generation was started.');
+    const failure = new Error('A billing-disabled Gemini API project could not be verified. No generation was started.');
+    failure.readinessStage = stage;
+    failure.readinessHttpStatus = httpStatus;
+    throw failure;
   }
   return key;
 }

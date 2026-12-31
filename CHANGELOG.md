@@ -9,6 +9,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+## [0.10.7] - 2026-12-31
+
+### Added
+
+- Expose a read-only, redacted readiness check for the single-file billing guard.
+
 ## [0.10.6] - 2026-12-31
 
 ### Added
