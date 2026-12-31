@@ -32,6 +32,7 @@ and canonical `supplies`. Unknown keys and malformed contracts fail closed.
 | `products` | Verify a configured `quantity_header` multiplied by its printed selling `rate_header` equals the named `total` reference. Both headers must be recognized quantity/rate fields, writable, present, unambiguous and numeric. |
 | `allocations` | Sum component `parts` into a canonical cost field or configured numeric header. |
 | `defaults` | Numeric defaults for exact headers, admitted only after explicit absence evidence. Literal `aliases` and complete `absence_statements` are optional. |
+| `tax_inclusive` | Explicitly authorize zero additional VAT when the printed amounts already include tax. |
 | `electricity_consumption` | Enable quantity/rate evidence checks for this scope. |
 | `customer_code_prefixes` | Literal prefixes for recognizing a customer code mislabelled as a contract number. |
 | `identifier_absence_statements` | Complete literal absence diagnostics; `{supplier}` and `{customer_code}` are the only substitutions. |
@@ -108,3 +109,33 @@ Profiles with fixed column bindings require those writable columns to exist.
 Historical reference corrections require a fresh row snapshot and source PDF,
 exact identity and prior-value checks, a journal, narrow reference-cell writes
 and fresh readback. Do not reimport a correct financial row to change its month.
+
+## Source-verified recovery
+
+The owner-only recovery accepts a reviewed transcription bound to the exact PDF
+SHA-256. It requires a matching approved invoice contract. It never calls a
+model, replaces an existing row, or bypasses normal validation and rollback.
+
+Prepare a private JSON draft with `reviewed: true`, `extraction` matching the
+normal extraction schema, and `evidence` containing verbatim PDF text quotes
+for each populated field. Use `source_components:<id>` and
+`sheet_values:<header>` as evidence keys for those collections. Classifications
+require the owner's semantic review. Dates must match a supported printed date
+format. Each component must have a distinct printed occurrence. A zero
+additional VAT may be marked with `profile_fields: {"vat":"tax_inclusive"}`
+only when the approved contract explicitly declares `tax_inclusive: true`.
+The corresponding evidence must quote the printed tax-inclusive label.
+
+Run `python3 scripts/verify_invoice_source.py --pdf PDF --draft DRAFT --output
+MANIFEST` with Poppler's `pdftotext` installed. The helper checks literal
+quotes and values against local PDF text and creates a private, non-overwriting
+manifest. Image-only PDFs and unsupported formats require manual review.
+
+Use `previewSourceVerifiedInvoiceRecovery(fileId, manifestJson)` through the
+owner-only Execution API before `importSourceVerifiedInvoiceRecovery`. The
+runtime checks the PDF hash, approved profile, route, duplicate state and normal
+validators again under the processing lock. The owner is responsible for
+reviewing semantic correspondence and for using the local verifier. The
+runtime trusts this owner attestation and cannot independently extract PDF text.
+The source cell receives a hash note and the normal success report records the
+recovery. Keep drafts and manifests outside the repository.

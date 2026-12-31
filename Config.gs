@@ -3,7 +3,7 @@ var catalogerNoPaidFallback_ = false;
 var catalogerVerifiedGeminiKey_ = '';
 
 const CONFIG = Object.freeze({
-  APP_VERSION: '0.10.7',
+  APP_VERSION: '0.10.8',
   // Bootstrap fallback for explicit pins; automatic selection is the default
   // for new installations and resolves each provider's catalog independently.
   DEFAULT_MODEL: 'gemini-3.5-flash-lite',
@@ -162,7 +162,7 @@ function getApplicationVersion() {
 /**
  * Validate the values that must be saved manually in Script Properties.
  */
-function assertCatalogConfiguration_() {
+function assertCatalogConfiguration_(options) {
   const key = CONFIG.PROPERTY_KEYS;
   const missing = [
     key.NOTIFICATION_RECIPIENT,
@@ -175,6 +175,11 @@ function assertCatalogConfiguration_() {
 
   if (missing.length > 0) {
     throw new Error('Configure these Script Properties first: ' + missing.join(', '));
+  }
+
+  if (options && options.withoutModel === true) {
+    getAutomationConfig_();
+    return;
   }
 
   if (getGeminiBackend_() === 'gemini_api' && !getScriptProperty_(key.GEMINI_API_KEY)) {

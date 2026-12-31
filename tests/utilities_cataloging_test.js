@@ -12010,3 +12010,158 @@ testRestrictedBillingPreflightUsesOneDeadline();
 
 
 console.log('Utilities cataloging tests passed.');
+
+function testSourceVerifiedRecovery() {
+  const hash = 'a'.repeat(64);
+  for (const supplier of ['SUPPLIER', 'ANOTHER SUPPLIER']) {
+    const f = createReviewImportLifecycleFixture();
+    const c = f.context;
+    c.sha256ForFile_ = () => hash;
+    c.getSheetHeadersBySupply_ = () => ({ Water: f.layout.headers });
+    c.normalizeSupplier_ = value => String(value || '').trim().toUpperCase();
+    c.normalizeSupplyType_ = value => value;
+    c.classifyAddress_ = () => 'import';
+    c.getConfiguredSecondaryInvoiceHeaders_ = () => [];
+    c.inferInvoiceFrequency_ = () => {};
+    const realDefaults = c.applyApprovedProfileFieldDefaults_;
+    c.applyApprovedProfileFieldDefaults_ = () => {};
+    c.validateServiceIdentityForInvoice_ = () => ({ valid: true });
+    c.validateTargetSheetValues_ = () => ({ valid: true });
+    const contract = c.parseInvoiceContract_('```invoice-contract\n' + JSON.stringify({
+      version: 1, supplies: ['Water'], tax_inclusive: true,
+      components: ['base', 'fee', 'tax'].map(id => ({ id })),
+      checks: [{ total: 'field:total', parts: ['base', 'fee', 'tax'] }],
+      defaults: [{ header: 'Collection charges', value: 0, aliases: ['Collection fee'] }]
+    }) + '\n```');
+    c.getApprovedInvoiceContract_ = (_policy, e) => e.supplier === supplier ? contract : null;
+    const raw = { ...validInvoice(), supplier, source_components: [
+      { id: 'base', amount: 10, source_evidence: 'printed' },
+      { id: 'fee', amount: 2, source_evidence: 'printed' },
+      { id: 'tax', amount: 2.64, source_evidence: 'printed' }
+    ] };
+    const evidence = Object.fromEntries(Object.keys(raw).map(key => [key, 'reviewed quote']));
+    evidence.vat = 'VAT 2.64';
+    for (const id of ['base', 'fee', 'tax']) { evidence['source_components:' + id] = 'printed ' + id; }
+    const manifest = { version: 1, method: 'local-pdf-text-v1', reviewed: true,
+      sha256: hash, extraction: raw, evidence };
+    const prepare = value => c.prepareSourceVerifiedInvoice_(f.file, JSON.stringify(value), '', Date.now() + 120000);
+    assert.throws(() => prepare({ ...manifest, sha256: 'b'.repeat(64) }), /does not match/);
+    assert.throws(() => prepare({ ...manifest, reviewed: false }), /does not match/);
+    assert.throws(() => prepare({ ...manifest, evidence: {} }), /source quote|source evidence/);
+    assert.throws(() => prepare({ ...manifest, extraction: { ...raw, supplier: 'UNKNOWN' } }), /approved invoice contract/);
+    assert.throws(() => prepare({ ...manifest, extraction: { ...raw, total: 99 } }), /contract failed/);
+    assert.throws(() => prepare({ ...manifest, extraction: { ...raw, injected: true } }), /complete reviewed/);
+    for (const key of ['__proto__', 'constructor', 'toString']) {
+      const injected = JSON.parse(JSON.stringify(raw).slice(0, -1) + ',"' + key + '":{}}');
+      assert.throws(() => prepare({ ...manifest, extraction: injected }), /complete reviewed/);
+    }
+    assert.throws(() => prepare({ ...manifest, extraction: { ...raw, vat: 0 },
+      evidence: { ...evidence, vat: 'Unrelated 0' } }), /tax-labelled/);
+    c.applyApprovedProfileFieldDefaults_ = realDefaults;
+    c.getSheetHeadersBySupply_ = () => ({ Water: f.layout.headers.concat(['Collection charges']) });
+    const withAbsence = { ...manifest, profile_absences: [
+      { header: 'Collection charges', labels: ['Collection charges', 'Collection fee'] }
+    ] };
+    const defaulted = prepare(withAbsence);
+    assert.equal(defaulted.extracted.sheet_values.find(x => x.header === 'Collection charges').value, 0);
+    assert.throws(() => prepare({ ...withAbsence, extraction: { ...raw,
+      sheet_values: [{ header: 'Collection fee', value: 1 }] },
+      evidence: { ...evidence, 'sheet_values:Collection fee': 'Collection fee 1' } }),
+    /does not authorize this absence/);
+    c.applyApprovedProfileFieldDefaults_ = () => {};
+    const prepared = prepare(manifest);
+    assert.equal(prepared.validation.valid, true);
+    c.extractUtilityData_ = () => { throw Error('Model must not be called'); };
+    let note = '';
+    const originalRange = f.sheet.getRange;
+    f.sheet.getRange = (...args) => {
+      const range = originalRange(...args);
+      return { ...range, setNote: value => { note = value; }, getNote: () => note };
+    };
+    const result = c.processIntakeFile_(f.file, f.root, '', Date.now() + 120000, null, prepared);
+    assert.equal(result.status, 'IMPORTED', JSON.stringify(result));
+    assert.equal(f.isInserted(), true);
+    assert.equal(f.parentId(), 'archive');
+    assert.match(note, new RegExp(hash));
+    assert.equal(f.calls(), 0);
+  }
+
+  const f = createReviewImportLifecycleFixture();
+  const c = f.context;
+  c.sha256ForFile_ = () => hash;
+  c.extractUtilityData_ = () => { throw Error('Model must not be called'); };
+  const originalRange = f.sheet.getRange;
+  f.sheet.getRange = (...args) => ({ ...originalRange(...args),
+    setNote: () => { throw Error('note write failed'); } });
+  const result = c.processIntakeFile_(f.file, f.root, '', Date.now() + 120000, null, {
+    extracted: validInvoice(), validation: { valid: true }, verification: { sha256: hash }
+  });
+  assert.equal(result.status, 'ERROR');
+  assert.equal(f.isInserted(), false);
+  assert.equal(f.parentId(), 'root');
+  assert.equal(f.name(), 'invoice.pdf');
+}
+testSourceVerifiedRecovery();
+
+function testSourceRecoveryEntryPoints() {
+  const hash = 'a'.repeat(64);
+  for (const scenario of ['preview', 'import', 'duplicate', 'existing', 'journal', 'pending']) {
+    const f = createReviewImportLifecycleFixture();
+    const c = f.context;
+    c.DriveApp.getFolderById = () => f.root;
+    c.assertCatalogConfiguration_ = options => assert.equal(options.withoutModel, true);
+    c.withCatalogProcessingLock_ = (_name, run) => run();
+    c.isDirectIntakePdf_ = () => true;
+    c.hasMutationJournal_ = () => scenario === 'journal';
+    c.loadTrustedExtractionPolicy_ = () => 'approved';
+    c.prepareSourceVerifiedInvoice_ = () => ({ extracted: validInvoice(),
+      validation: { valid: true }, verification: { method: 'local-pdf-text-v1', sha256: hash } });
+    c.sha256ForFile_ = () => hash;
+    c.findDuplicate_ = () => ({ status: scenario === 'duplicate' ? 'conflict' : 'none' });
+    c.assertSourceNotImportedInConfiguredSheets_ = () => {
+      if (scenario === 'existing') { throw Error('Source already imported'); }
+    };
+    c.extractUtilityData_ = () => { throw Error('Model must not be called'); };
+    c.addOperatorLinksToResult_ = () => {};
+    c.finalizeCatalogResults_ = () => {};
+    if (scenario === 'pending') { f.store.PENDING_REPORT_unrelated = '{}'; }
+    const originalRange = f.sheet.getRange;
+    let note = '';
+    f.sheet.getRange = (...args) => ({ ...originalRange(...args),
+      setNote: value => { note = value; }, getNote: () => note });
+    if (scenario === 'preview') {
+      assert.equal(c.previewSourceVerifiedInvoiceRecovery(f.file.getId(), '{}').status, 'VERIFIED');
+      assert.equal(f.isInserted(), false);
+    } else if (scenario === 'import') {
+      const result = c.importSourceVerifiedInvoiceRecovery(f.file.getId(), '{}');
+      assert.equal(result.status, 'IMPORTED');
+      assert.equal(result.sourceVerification.sha256, hash);
+      assert.equal(f.calls(), 0);
+    } else {
+      assert.throws(() => c.importSourceVerifiedInvoiceRecovery(f.file.getId(), '{}'));
+      assert.equal(f.isInserted(), false);
+      assert.equal(f.parentId(), 'root');
+      assert.equal(f.calls(), 0);
+    }
+  }
+}
+testSourceRecoveryEntryPoints();
+
+function testSourceRecoveryChecksEveryConfiguredSheet() {
+  const c = loadCataloger();
+  c.getAutomationConfig_ = () => ({ sheet_by_supply: { Water: 'Water', Gas: 'Gas' } });
+  c.getSpreadsheetId_ = () => 'book';
+  c.getSheetLayout_ = () => ({ headerRow: 1, lookup: { source: 1 } });
+  c.findHeaderIndex_ = () => 1;
+  let linked = false;
+  c.SpreadsheetApp.openById = () => ({ getSheetByName: name => ({
+    getLastRow: () => 2,
+    getRange: () => ({ getFormulas: () => [['']], getDisplayValues: () => [['']],
+      getRichTextValues: () => [[{ getRuns: () => [{ getLinkUrl: () =>
+        linked && name === 'Gas' ? 'https://drive.test/source-id' : '' }] }]] })
+  }) });
+  assert.doesNotThrow(() => c.assertSourceNotImportedInConfiguredSheets_('source-id', 'Water'));
+  linked = true;
+  assert.throws(() => c.assertSourceNotImportedInConfiguredSheets_('source-id', 'Water'), /already contains/);
+}
+testSourceRecoveryChecksEveryConfiguredSheet();

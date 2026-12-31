@@ -64,6 +64,7 @@ test: ## Run installer helper and Apps Script tests
 	@node tests/project_contract_test.js
 	@node tests/utilities_cataloging_test.js
 	@node tests/invoice_contracts_test.js
+	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p verify_invoice_source_test.py
 
 lint-shell: ## Lint all shell scripts
 	@$(SHELLCHECK) --enable=all $(SHELL_FILES)

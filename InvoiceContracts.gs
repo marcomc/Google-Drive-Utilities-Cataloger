@@ -102,9 +102,10 @@ function parseInvoiceContract_(text) {
   const list = function (value) { return value === undefined ? [] : value; };
   const invalid = function () { throw new Error('Approved invoice contract is malformed or unsupported.'); };
   if (!keys(contract, ['version', 'supplies', 'components', 'checks', 'allocations',
-    'defaults', 'products', 'electricity_consumption', 'customer_code_prefixes', 'identifier_absence_statements']) ||
+    'defaults', 'products', 'electricity_consumption', 'tax_inclusive', 'customer_code_prefixes', 'identifier_absence_statements']) ||
     contract.version !== 1 || !strings(contract.supplies, 20) || !contract.supplies.length ||
-    typeof contract.electricity_consumption !== 'undefined' && typeof contract.electricity_consumption !== 'boolean') {
+    typeof contract.electricity_consumption !== 'undefined' && typeof contract.electricity_consumption !== 'boolean' ||
+    typeof contract.tax_inclusive !== 'undefined' && typeof contract.tax_inclusive !== 'boolean') {
     invalid();
   }
   ['components', 'checks', 'allocations', 'defaults', 'products'].forEach(function (key) {
