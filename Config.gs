@@ -3,7 +3,7 @@ var catalogerNoPaidFallback_ = false;
 var catalogerVerifiedGeminiKey_ = '';
 
 const CONFIG = Object.freeze({
-  APP_VERSION: '0.10.6',
+  APP_VERSION: '0.10.7',
   // Bootstrap fallback for explicit pins; automatic selection is the default
   // for new installations and resolves each provider's catalog independently.
   DEFAULT_MODEL: 'gemini-3.5-flash-lite',

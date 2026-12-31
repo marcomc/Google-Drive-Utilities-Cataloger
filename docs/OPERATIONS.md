@@ -381,6 +381,7 @@ unchanged PDF checksum.
 | `processDueGeminiOverloadRetries` | Managed one-minute trigger. | Processes only due persisted model-chain, rate-limit, high-demand, or incomplete-response retries by file ID; do not run it manually to bypass the schedule. |
 | `processSingleIntakeFile(fileId)` | Controlled single-file automatic import; accepts only a PDF file ID. | Processes that intake PDF through extraction, validation, and journaled import. |
 | `previewUtilityInvoiceExtraction(fileId)` | Automatically extract and validate an intake or archived PDF within the configured root. | Uses the normal model/repair pipeline and quota accounting, without importing or changing the PDF. |
+| `getGeminiNoPaidFallbackReadiness()` | Read-only owner diagnostic. | Returns only readiness, the failed verification stage and HTTP status. Does not generate content or expose credentials. |
 | `processSingleIntakeFileWithoutPaidFallback(fileId)` | Owner-controlled single-file recovery. | Uses the configured Gemini Developer API and blocks Vertex fallback for this execution. Requires the Developer API as the primary backend. |
 | `processSingleIntakeFileByName(fileName)` | Owner-controlled recovery when the exact intake filename is known. | Resolves one direct-root PDF by exact name and delegates to `processSingleIntakeFile`; missing or ambiguous matches fail closed. |
 
