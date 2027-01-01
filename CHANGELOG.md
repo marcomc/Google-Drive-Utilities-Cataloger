@@ -7,7 +7,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
+### Changed
+
+- Consolidate the repository's `AGENTS.md` into shorter, action-oriented
+  instructions and clarify checks for source-verified recovery and deployment.
+
+## [0.10.9] - 2027-01-01
+
+### Fixed
+
+- Reject truncated invoice, contract and customer identifiers and require a separate printed occurrence for each component during local PDF recovery. (#39)
 
 ## [0.10.8] - 2026-12-31
 

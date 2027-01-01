@@ -42,10 +42,10 @@ def is_quantity_field(key):
         r"quantity consumption f[123]|quantità consumi(?: f[123])?)", key, re.IGNORECASE))
 
 
-def has_safe_numeric_quote(quote, text):
-    """Reject evidence clipped from a larger number in the full PDF text."""
+def numeric_quote_spans(quote, text):
+    """Yield the exact occurrences that passed the numeric boundary checks."""
     if not quote:
-        return False
+        return
     for match in re.finditer("(?=" + re.escape(quote) + ")", text):
         before, after = text[:match.start()], text[match.start() + len(quote):]
         # Some combining marks have no precomposed form and are not matched by
@@ -66,8 +66,86 @@ def has_safe_numeric_quote(quote, text):
             re.match(r"[\w.,+−-]", after) or re.match(r"\s+\d{3}(?!\d)", after)
         ):
             continue
-        return True
+        yield match.start(), match.start() + len(quote)
+
+
+def has_safe_numeric_quote(quote, text):
+    return any(numeric_quote_spans(quote, text))
+
+
+# Recognize field labels explicitly. Punctuation alone may be part of a code.
+IDENTIFIER_LABEL = re.compile(
+    r"(?:^|\s)(?:(?:invoice|document|contract) (?:number|no\.?)|"
+    r"(?:customer|client|customer/client) code|user id|numero (?:fattura|documento|"
+    r"contratto|cliente|cliente/utente)|(?:fattura|documento|contratto) n[.°]?|"
+    r"n fattura|codice (?:contratto|cliente)|id utente)(?: +| *[:=] *)$|"
+    r"(?:^|\s)(?:code|id|codice|invoice|contract|fattura|contratto) *[:=] *$", re.IGNORECASE)
+
+
+def identifier_matches(value, quote, text):
+    """Match one complete field, keeping layout columns and identifier case."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    value = unicodedata.normalize("NFC", value.strip())
+    quote = unicodedata.normalize("NFC", quote.strip())
+    text = unicodedata.normalize("NFC", text)
+    # A single space may belong to an identifier. Use field delimiters or
+    # column breaks from pdftotext -layout to distinguish adjacent data.
+    if re.search(r"\s{2,}|[\t\r\n]", value):
+        return False
+    offsets = [m.start() for m in re.finditer("(?=" + re.escape(value) + ")", quote)]
+    if not offsets:
+        return False
+    for match in re.finditer("(?=" + re.escape(quote) + ")", text):
+        for offset in offsets:
+            start = match.start() + offset
+            end = start + len(value)
+            left = text[:start]
+            right = text[end:]
+            left_ok = (not left or IDENTIFIER_LABEL.search(left) or
+                       re.search(r"^ *$|\s{2,}$|[\t\r\n]$", left))
+            right_ok = not right or re.match(r"\s{2,}|[\t\r\n]| *[;,.](?:\s|$)| *$", right)
+            if left_ok and right_ok:
+                return True
     return False
+
+
+def verify_component_occurrences(components, text):
+    """Find a non-overlapping assignment, allowing an earlier choice to move."""
+    if len(components) > 100:
+        raise ValueError("Too many printed components")
+    choices = []
+    remaining = 10000
+    for quote in sorted(set(components)):
+        spans = []
+        for span in numeric_quote_spans(quote, text):
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError("Too many candidate occurrences; quote more context")
+            spans.append(span)
+        if len(spans) < components.count(quote):
+            raise ValueError("Missing or reused printed component occurrence")
+        choices.extend([spans] * components.count(quote))
+    choices.sort(key=len)
+    reserved = []
+
+    def assign(index):
+        nonlocal remaining
+        if index == len(choices):
+            return True
+        for start, end in choices[index]:
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError("Ambiguous component occurrences; quote more context")
+            if all(end <= left or start >= right for left, right in reserved):
+                reserved.append((start, end))
+                if assign(index + 1):
+                    return True
+                reserved.pop()
+        return False
+
+    if not assign(0):
+        raise ValueError("Missing or reused printed component occurrence")
 
 
 def date_matches(value, quote):
@@ -118,7 +196,7 @@ def verify_draft(draft, text, pdf_bytes):
             for label in labels
         ):
             raise ValueError("A declared absent field appears in the PDF or lacks labels")
-    component_spans = []
+    components = []
     for key, value in evidence_values(extraction):
         if key in seen:
             raise ValueError("Duplicate evidence key")
@@ -130,14 +208,12 @@ def verify_draft(draft, text, pdf_bytes):
             raise ValueError("Quote not found in PDF text: " + key)
         # These classifications require the owner's semantic review of the quote.
         if key.startswith("source_components:"):
-            identity = normalized(quote)
-            start = normalized_text.find(identity)
-            while start >= 0 and any(start < end and start + len(identity) > begin
-                                     for begin, end in component_spans):
-                start = normalized_text.find(identity, start + 1)
-            if start < 0:
-                raise ValueError("Printed component occurrence reused: " + key)
-            component_spans.append((start, start + len(identity)))
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or (
+                Decimal(str(value)) not in numeric_tokens(quote)
+            ):
+                raise ValueError("Invalid printed component amount: " + key)
+            components.append(normalized(quote))
+            continue
         if key == "vat" and key not in profile_fields and not re.search(
             r"\b(?:iva|vat|tax)\b", quote, re.IGNORECASE
         ):
@@ -150,7 +226,9 @@ def verify_draft(draft, text, pdf_bytes):
         if key in {"document_type", "supply_type", "billing_cycle_kind",
                    "frequency_source_evidence"}:
             continue
-        if key in {"issue_date", "period_start", "period_end"}:
+        if key in {"identifier", "contract_number", "customer_code"}:
+            matches = identifier_matches(value, quote, text)
+        elif key in {"issue_date", "period_start", "period_end"}:
             matches = date_matches(value, quote)
         elif isinstance(value, bool):
             matches = False
@@ -167,6 +245,7 @@ def verify_draft(draft, text, pdf_bytes):
                            has_safe_numeric_quote(normalized(value), normalized(quote)))
         if not matches:
             raise ValueError("Value does not match quoted evidence: " + key)
+    verify_component_occurrences(components, normalized_text)
     if not seen or not normalized_text:
         raise ValueError("No verifiable PDF text")
     return {"version": 1, "method": "local-pdf-text-v1", "reviewed": True,
