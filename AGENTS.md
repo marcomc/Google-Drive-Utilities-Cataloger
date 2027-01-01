@@ -180,9 +180,11 @@
   strategy, header count, hidden-dimension strategy, null interpolation, and
   row/column transposition. Cover refresh, rollback, and journal-recovery paths
   with customized-chart regressions.
-  Explicit owner-authorized adoption must also preserve chart identity and source
-  cell formats. Verify API readback, runtime wiring, and rendered output as
-  separate evidence; include cross-year ranges and custom presentation.
+  Assert the final billed month has the terminal point and the next month has no
+  synthetic value. Explicit owner-authorized adoption must also preserve chart
+  identity and source cell formats. Verify API readback, runtime wiring, and
+  rendered output as separate evidence; include cross-year ranges and custom
+  presentation.
   Check representative formulas in the destination locale for errors, and render
   affected charts after writing or hiding source ranges.
   Preserve ambiguous historical aggregates without inventing per-period values,
@@ -272,7 +274,9 @@
   For scalar-to-range changes, trace every consumer and fallback; validate
   write/readback and actual formulas with cross-year periods and service years
   differing from invoice years, and reject missing endpoints before mutation.
-  Never infer monthly allocation from range labels.
+  Never infer monthly allocation from range labels. Exclude multi-month and
+  cross-year quantities from finer comparisons, explain exclusions, preserve
+  schema anchors and keep historical corrections preview-only.
 - When first-invoice identity bootstrap is supported, require a verified
   metadata row, literal formula-free controls, and a pristine no-data boundary
   before any write; legacy header-row-1 or partial/formula-backed sheets must
@@ -285,8 +289,12 @@
   failure, persist a redacted retry marker and ensure every scheduled recovery
   path consumes it without reprocessing PDFs. Retain the marker on failure and
   clear it only after a successful normal or scheduled refresh.
-- Include extensibility and configuration boundaries in the finite acceptance
-  matrix before implementation. Test supplier renaming, future model discovery
+- Keep supplier reading and allocation knowledge in approved profiles and use
+  provider/family capability rules instead of static version or fallback tables.
+  Validate generic monetary evidence in the engine; avoid supplier-specific
+  schema or validation branches. Include extensibility and configuration
+  boundaries in the finite acceptance matrix before implementation. Test
+  supplier renaming, future model discovery
   and reasoning, and unknown-supplier profile creation separately from template
   installation; a passing example alone does not prove architectural conformance.
 - Require the affected real-document acceptance result alongside extraction
@@ -299,6 +307,18 @@
   across every public entry point, preserve the last sanitized schema-valid
   extraction across malformed later responses, bound targeted repair passes,
   and test the maximum call count plus the no-mutation exhaustion path.
+- Admit extraction history to a reusable cache only for the explicitly complete
+  `available` state. Re-read missing, incomplete, limited, unavailable or unknown
+  evidence and test recovery to a complete result.
+- When an extraction deadline expires, retain bounded sanitized validation
+  context alongside the last schema-valid extraction without weakening the
+  blocking decision; measure repair preparation separately from provider latency.
+- Before classifying an unrenamed supplier copy as a missed import or proposing
+  deletion, correlate file identity and checksum with sheet hyperlinks, report
+  identities and project creation dates; distinguish separately created originals
+  from normalized imports.
+  A file creation timestamp does not establish when it entered a folder; do not
+  delete duplicates without the requested authorization.
 - Keep localized diagnostic recognition bounded and table-driven. Cover common
   grammatical wrappers and word-order variants alongside ambiguity and mismatch
   vetoes, and verify the final validator outcome rather than the helper alone.
