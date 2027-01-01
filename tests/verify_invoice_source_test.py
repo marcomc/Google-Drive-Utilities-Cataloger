@@ -66,6 +66,67 @@ class SourceVerificationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify.verify_draft(draft, self.text() + " Fee 0", b"pdf")
 
+    def test_canonical_identifiers_require_complete_printed_values(self):
+        for key in ("identifier", "contract_number", "customer_code"):
+            for printed, value in (
+                ("AB 123", "AB"), ("AB 123", "123"), ("AB 123", "ab 123"),
+                ("INV-12345", "INV-123"), ("00123456", "123"), ("00123456", "123456"),
+                ("00123-AB", "00123"), ("A/00123/B", "00123"), ("A.00123", "00123"),
+                ("A / 00123", "00123"), ("A+00123", "00123"), ("A–00123", "00123"),
+                ("A:00123", "00123"), ("A=00123", "00123"), ("A;00123", "00123"),
+                ("00123;ABC", "00123"), ("A[00123]", "00123"), ("A(00123)", "00123"),
+                ("A: 00123", "00123"), ("00123)ABC", "00123"),
+                ("A_00123", "00123"), ("00123", 123), ("q\u0301", "q"), ("AB", " "),
+            ):
+                for quote in ("Code: " + printed, str(value)):
+                    with self.subTest(key=key, printed=printed, value=value, quote=quote):
+                        draft = self.draft()
+                        draft["extraction"][key] = value
+                        draft["evidence"][key] = quote
+                        with self.assertRaises(ValueError):
+                            verify.verify_draft(draft, self.text() + " Code: " + printed, b"pdf")
+
+    def test_canonical_identifiers_preserve_text_and_normalize_unicode(self):
+        for key in ("identifier", "contract_number", "customer_code"):
+            for printed, value in (("INV/01-001.A", "INV/01-001.A"), ("00123", "00123"),
+                                   ("caffe\u0300-001", "caffè-001"), ("AB 123", "AB 123")):
+                draft = self.draft()
+                draft["extraction"][key] = value
+                draft["evidence"][key] = "Code: " + value
+                result = verify.verify_draft(draft, self.text() + " Code: " + printed + ", next", b"pdf")
+                self.assertEqual(result["extraction"][key], value)
+
+    def test_component_reservation_uses_only_valid_occurrences(self):
+        draft = self.draft()
+        for item in draft["extraction"]["source_components"][-2:]:
+            item["amount"] = 2
+        draft["evidence"]["source_components:first"] = "2.00"
+        draft["evidence"]["source_components:second"] = "Device 2.00"
+        text = self.text().split(" Device")[0]
+        for _ in range(2):
+            for invalid in ("12.00", "-2.00", "2.001"):
+                with self.assertRaises(ValueError):
+                    verify.verify_draft(draft, text + " Other " + invalid + " Device 2.00", b"pdf")
+            verify.verify_draft(draft, text + " Other 12.00 Device 2.00 Other 2.00", b"pdf")
+            draft["extraction"]["source_components"].reverse()
+
+    def test_identifier_uses_layout_boundaries(self):
+        for text in ("Invoice number 00123", "Codice cliente 00123",
+                     "Code:00123", "Fattura n.: 00123", "Contract number=00123",
+                     "Code: 00123   Amount: 32", "Code: 00123\nNext", "00123", "Code: 00123."):
+            self.assertTrue(verify.identifier_matches("00123", "00123", text), text)
+        self.assertFalse(verify.identifier_matches("00123", "00123", "Code: 00123-AB"))
+
+    def test_overlapping_component_choices_allow_a_distinct_assignment(self):
+        for quotes in (["Device 2.00", "2.00 EUR"], ["2.00 EUR", "Device 2.00"]):
+            verify.verify_component_occurrences(quotes, "Device 2.00 EUR Device 2.00")
+            with self.assertRaises(ValueError):
+                verify.verify_component_occurrences(quotes, "Device 2.00 EUR")
+        # Identical repeated values must fit the invoice contract limit.
+        verify.verify_component_occurrences(["Item 2.00"] * 100, "Item 2.00 " * 100)
+        with self.assertRaises(ValueError):
+            verify.verify_component_occurrences(["Item 2.00"] * 101, "Item 2.00 " * 101)
+
     def test_pdf_text_uses_exact_hashed_bytes(self):
         with patch.object(verify.subprocess, "run", return_value=Mock(stdout=b"source")) as run:
             self.assertEqual(verify.extract_pdf_text(b"immutable-pdf"), "source")

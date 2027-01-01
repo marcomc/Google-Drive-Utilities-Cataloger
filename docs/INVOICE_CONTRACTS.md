@@ -121,8 +121,16 @@ normal extraction schema, and `evidence` containing verbatim PDF text quotes
 for each populated field. Use `source_components:<id>` and
 `sheet_values:<header>` as evidence keys for those collections. Classifications
 require the owner's semantic review. Dates must match a supported printed date
-format. Each component must have a distinct printed occurrence. A zero
-additional VAT may be marked with `profile_fields: {"vat":"tax_inclusive"}`
+format. Transcribe the full invoice number, contract number and customer
+code as text, preserving case, leading zeros and separators. Use verbatim
+quotes within a field. Single spaces can belong to an identifier. The verifier
+uses layout columns, line breaks, explicit delimiters and supported English
+or Italian field labels to establish boundaries. Ambiguous layouts require
+manual review.
+
+Each component needs a separate matching occurrence, even for equal amounts.
+Use more specific quotes if overlapping excerpts exhaust the bounded search.
+Zero additional VAT may be marked with `profile_fields: {"vat":"tax_inclusive"}`
 only when the approved contract explicitly declares `tax_inclusive: true`.
 The corresponding evidence must quote the printed tax-inclusive label.
 
