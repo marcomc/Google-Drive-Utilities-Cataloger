@@ -7,7 +7,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
+### Changed
+
+- Consolidate the repository's `AGENTS.md` into shorter, action-oriented
+  instructions and clarify checks for source-verified recovery and deployment.
 
 ## [0.10.9] - 2027-01-01
 
